@@ -54,5 +54,8 @@ jobs:
       # ESLint's own minimatch@3, the 1.x line has no patched release, and
       # overriding it to 5.x crashes ESLint's config loader. Nothing in it
       # ships. Drop the ignore the moment ESLint stops depending on it.
+      #
+      # vite is held at 6.4.6 or later in pnpm.overrides, because vitest's
+      # range lets the lockfile keep an older 6.x with known advisories.
       - run: pnpm audit --audit-level high
         if: matrix.node == 24

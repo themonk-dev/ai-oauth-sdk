@@ -3,8 +3,16 @@
   // wrangler will not guess which project in the pnpm workspace to ship.
   "name": "ai-oauth-sdk-docs",
   "compatibility_date": "2026-08-01",
+  // only answers /api/beacon.js (Cloudflare Web Analytics); the pages never run it
+  "main": "./docs/worker/index.ts",
+  // Cloudflare Web Analytics token, one secret shared by every site (see docs/worker/beacon.ts)
+  "secrets_store_secrets": [
+    { "binding": "CF_BEACON_TOKEN", "store_id": "3e8c7dd3d7584fdb93b7c0a9dfa80a71", "secret_name": "CF_BEACON_TOKEN" }
+  ],
   "assets": {
     "directory": "./docs/build/client",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/beacon.js"],
     "html_handling": "auto-trailing-slash",
     // Not `single-page-application`: pages are prerendered, and that would
     // answer an unknown URL with `/`'s HTML, hydrating the wrong route.

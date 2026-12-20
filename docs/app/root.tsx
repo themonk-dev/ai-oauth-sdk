@@ -40,6 +40,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <RootProvider search={{ SearchDialog }}>{children}</RootProvider>
         <ScrollRestoration />
         <Scripts />
+        {/* Cloudflare Web Analytics; the Worker adds the token (see worker/beacon.ts) */}
+        <script defer src="/api/beacon.js" />
       </body>
     </html>
   )
