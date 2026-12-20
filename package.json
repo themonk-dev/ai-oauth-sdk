@@ -49,6 +49,9 @@
       "ignoreGhsas": [
         "GHSA-mh99-v99m-4gvg"
       ]
+    },
+    "overrides": {
+      "vite@<6.4.6": "6.4.6"
     }
   }
 }
