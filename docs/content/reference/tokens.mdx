@@ -18,6 +18,7 @@ interface TokenSet {
   idToken?: string
   accountId?: string
   email?: string
+  clientId?: string
   provider: string
   tokenEndpointOrigin?: string
   raw: Record<string, unknown>
@@ -34,6 +35,7 @@ interface TokenSet {
 | `idToken` | `string` | OIDC id token, where one was returned. |
 | `accountId` | `string` | Provider account identifier, when derivable. |
 | `email` | `string` | Account email, when the provider returns or encodes one. |
+| `clientId` | `string` | The client id the provider issued to your app, for `chatgpt`. Refresh and revocation use it. |
 | `provider` | `string` | The provider id this token belongs to. |
 | `tokenEndpointOrigin` | `string` | Origin of the token endpoint that issued it. Recorded by `setTokens()`; absent on records written before this field existed. |
 | `raw` | `Record<string, unknown>` | The untouched token-endpoint response. |

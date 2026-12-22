@@ -38,6 +38,8 @@ ${bold('LOGIN OPTIONS')}
   --paste               Print the URL and paste the result back
   --port <n>            Bind the loopback server to a specific port
   --timeout <seconds>   Give up waiting after N seconds
+  --new-registration    (chatgpt) Connect a different ChatGPT account than the
+                        one this slot last signed in with
 
 ${bold('CUSTOM PROVIDERS')}
   --authorize-url <url> Use any OAuth 2.0 provider, not just the built-ins.
@@ -59,8 +61,8 @@ ${bold('PROVIDERS')}
 
 ${bold('EXAMPLES')}
   ${dim('# Sign in, then use the token in a script')}
-  ai-oauth-sdk login openai
-  curl -H "Authorization: Bearer $(ai-oauth-sdk token openai)" \\
+  ai-oauth-sdk login chatgpt
+  curl -H "Authorization: Bearer $(ai-oauth-sdk token chatgpt)" \\
        https://api.openai.com/v1/models
 
   ${dim('# Keep the token out of shell history and the process table')}

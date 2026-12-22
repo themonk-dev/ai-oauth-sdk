@@ -5,6 +5,7 @@ import type { AuthClient } from '../client.js'
 import type { FetchLike, TokenSet } from '../types.js'
 import { openaiDeviceFlow } from '../receivers/openai-device.js'
 import { defineProvider } from './define.js'
+import { stripServerSideItems } from './responses-body.js'
 
 /**
  * OpenAI namespaces its custom claims under a URL. That key contains dots, so
@@ -36,7 +37,7 @@ export const codexBaseUrl = 'https://chatgpt.com/backend-api/codex'
  * constant: `docs/content/quick-start.mdx`, `docs/content/runtimes/cli.mdx` and
  * `packages/cli/README.md`. Update them alongside it.
  */
-export const codexClientVersion = '0.142.5'
+export const codexClientVersion = '0.179.0'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -80,17 +81,7 @@ export function normalizeCodexResponsesBody(
   out['include'] = [...include]
 
   if (Array.isArray(out['input'])) {
-    out['input'] = out['input']
-      .filter((item) => !(isRecord(item) && item['type'] === 'item_reference'))
-      .map((item) => {
-        if (!isRecord(item) || !('id' in item)) {
-          return item
-        }
-
-        const { id: _id, ...rest } = item
-
-        return rest
-      })
+    out['input'] = stripServerSideItems(out['input'])
   }
 
   delete out['max_output_tokens']
@@ -101,6 +92,12 @@ export function normalizeCodexResponsesBody(
 
 /**
  * OpenAI / ChatGPT — the flow the Codex CLI uses.
+ *
+ * Prefer `chatgpt` for a new app: it is OpenAI's documented route and signs in
+ * under your app's own name. This one presents your app as Codex and talks to a
+ * private endpoint, and stays because it covers what the other does not: a
+ * device flow for machines with no local browser, image generation, and driving
+ * the Codex CLI itself.
  *
  * Supply a `clientId`: your own, or `publicClientIds.openai` to present as the
  * Codex CLI. PKCE means no secret is involved either way. The three extra
@@ -113,7 +110,7 @@ export function normalizeCodexResponsesBody(
  */
 export const openai = defineProvider({
   id: 'openai',
-  label: 'ChatGPT (OpenAI)',
+  label: 'ChatGPT (Codex sign-in)',
   authorizationUrl: 'https://auth.openai.com/oauth/authorize',
   tokenUrl: 'https://auth.openai.com/oauth/token',
   deviceFlow: openaiDeviceFlow,
@@ -137,6 +134,14 @@ export const openai = defineProvider({
     codex_cli_simplified_flow: 'true',
   },
   tokenRequest: { style: 'form', includeClientIdInBody: true },
+  access: {
+    status: 'unofficial',
+    note:
+      'Presents your app as the Codex CLI. OpenAI points third-party apps to Sign in with ' +
+      'ChatGPT instead, which is the `chatgpt` provider.',
+    source: 'https://developers.openai.com/siwc/quickstart',
+    checkedAt: '2026-12-22',
+  },
   /**
    * The account id lives in the `id_token`, in one of three shapes depending on
    * whether the user is on a personal plan or in an organization.

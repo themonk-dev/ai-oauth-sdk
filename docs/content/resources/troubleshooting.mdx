@@ -78,12 +78,12 @@ See [database-backed storage](/docs/recipes/storage).
 
 ## Requests get a 401 even though I just signed in
 
-**The token is not for that API.** An OpenAI ChatGPT sign-in grants `openid`, `profile`, `email` and
+**The token is not for that API.** A sign-in through the `openai` (Codex) provider grants `openid`, `profile`, `email` and
 `offline_access`, and nothing else, so `api.openai.com/v1/models` answers `403 Missing scopes:
 api.model.read` and no scope in this flow can fix it. That token does open
 `chatgpt.com/backend-api/codex`, which is where `apiBaseUrl` points, so
-`createAuthenticatedFetch` reaches it without configuration. Issue an API key if you want the REST
-API itself, and pass `baseUrl: 'https://api.openai.com/v1'`.
+`createAuthenticatedFetch` reaches it without configuration. Use the
+[`chatgpt`](/docs/providers/chatgpt) provider for a token that `api.openai.com` accepts.
 
 **A missing provider header.** Claude OAuth bearers need `anthropic-beta: oauth-2025-04-20`
 alongside `anthropic-version`. `createAuthenticatedFetch` attaches both; a hand-rolled `headers`

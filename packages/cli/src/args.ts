@@ -103,6 +103,7 @@ export const KNOWN_FLAGS = [
   'auth-dir',
   'device',
   'paste',
+  'new-registration',
   'port',
   'timeout',
   'authorize-url',

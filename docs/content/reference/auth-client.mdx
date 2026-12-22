@@ -26,6 +26,7 @@ adds `sessionStorage`.
 | `clientId` | `string` | Required unless the descriptor sets requiresClientId: false. |
 | `clientSecret` | `string` | For providers that insist, such as Gemini. |
 | `scopes` | `string[]` | Replaces the provider's default scopes. |
+| `appName` | `string` | Your app's name on the consent screen, for a provider that registers apps (`chatgpt`). Defaults to `ai-oauth-sdk`. |
 | `redirectUri` | `string` | Fixed redirect URI. A receiver that owns its URI takes precedence. |
 | `storage` | `AuthStorage` | Where tokens and pending flows live. Defaults to `memoryStorage()`. |
 | `crypto` | `CryptoAdapter` | Random bytes and SHA-256. |
@@ -68,6 +69,9 @@ const tokens = await client.login({
 
 `state` is compared in constant time, and a callback carrying no `state` is rejected rather than
 waved through. Only providers with `echoesState: false` are exempt.
+
+`newRegistration: true` asks a provider that issues client ids (`chatgpt`) for a new one, which is how
+you switch to a different account.
 
 ### deviceLogin(options)
 

@@ -1038,8 +1038,8 @@ describe('configuration errors', () => {
     // The Passport model: nothing is silently defaulted, so a missing
     // credential is always an explicit error rather than a surprise identity.
     for (const id of Object.keys(providers)) {
-      /* OpenRouter sends no client_id at all. */
-      if (id === 'openrouter') {
+      /* OpenRouter sends no client_id at all, and OpenAI issues one during a ChatGPT sign-in. */
+      if (id === 'openrouter' || id === 'chatgpt') {
         continue
       }
 

@@ -14,6 +14,15 @@ const client = createNodeAuthClient({
 })
 ```
 
+<Callout type="warn" title="Organization licences only">
+  Google stopped serving free accounts, Google AI Pro and Google AI Ultra through this sign-in on 18
+  June 2026. It still works for a Gemini Code Assist Standard or Enterprise licence. For anyone else
+  the sign-in completes and the first Code Assist call is refused, so use a Gemini API key.
+
+  Google runs a separate pilot that lets approved apps use a Google AI Ultra plan. It approves each
+  app's own client, so this descriptor cannot offer it.
+</Callout>
+
 | Setting | Value |
 | --- | --- |
 | Authorization | `https://accounts.google.com/o/oauth2/v2/auth` |

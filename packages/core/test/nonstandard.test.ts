@@ -230,8 +230,9 @@ describe('Microsoft factory', () => {
 })
 
 describe('registry after expansion', () => {
-  it('exposes all seven built-ins', () => {
+  it('exposes all eight built-ins', () => {
     expect(Object.keys(providers).sort()).toEqual([
+      'chatgpt',
       'claude',
       'gemini',
       'github-copilot',

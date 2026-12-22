@@ -31,6 +31,9 @@ function parseClaudeCallback(input: string): CallbackParseResult {
  * ignored (RFC 8252), so any port works. `--paste` falls back to the hosted
  * page that displays a code, which is the right answer over SSH.
  *
+ * Anthropic's terms do not allow a third-party app to do this on a subscription
+ * plan; see `access` below before building on it.
+ *
  * The id was `anthropic` before 0.4. `previousIds` carries that, so a stored
  * credential is found under the old key once and moved to the new one.
  */
@@ -54,9 +57,9 @@ export const claude = defineProvider({
    *
    * ```ts
    * createAuthClient({
-   *   provider: 'anthropic',
-   *   clientId: publicClientIds.anthropic,
-   *   scopes: [...anthropic.scopes, 'org:create_api_key', 'user:file_upload'],
+   *   provider: 'claude',
+   *   clientId: publicClientIds.claude,
+   *   scopes: [...claude.scopes, 'org:create_api_key', 'user:file_upload'],
    * })
    * ```
    */
@@ -94,6 +97,15 @@ export const claude = defineProvider({
    * conflict with catching the callback locally.
    */
   extraAuthParams: { code: 'true' },
+  access: {
+    status: 'restricted',
+    note:
+      'Anthropic does not permit third-party apps to offer Claude sign-in or to send requests on ' +
+      'a Free, Pro, Max or Ultra plan. Use an API key, or run the unmodified Claude Code the ' +
+      'user signed in to themselves.',
+    source: 'https://code.claude.com/docs/en/legal-and-compliance',
+    checkedAt: '2026-12-22',
+  },
   /**
    * The endpoint accepts both form and JSON bodies — verified live, where an
    * invalid grant is answered identically either way. Other clients send JSON;

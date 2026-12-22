@@ -5,9 +5,9 @@ icon: RiGrokAiFill
 ---
 
 <Callout type="warn" title="Experimental">
-  This descriptor is marked `experimental`. Its endpoints come from xAI's OIDC discovery document
-  and its client id from the grok-cli source, neither of which xAI documents as a public interface.
-  Expect it to move.
+  This descriptor is marked `experimental`. xAI [supports](https://x.ai/news/grok-opencode) SuperGrok
+  and X Premium sign-in in OpenCode, and this uses the same endpoints and client id. It has published
+  no terms for other apps, so expect it to move.
 </Callout>
 
 ```ts
@@ -27,8 +27,17 @@ const client = createNodeAuthClient({
 | Revocation | `https://auth.x.ai/oauth2/revoke` |
 | Userinfo | `https://auth.x.ai/oauth2/userinfo` |
 | Redirect | loopback, port `56121` fixed, host `127.0.0.1` |
-| Scopes | `openid`, `profile`, `email`, `offline_access`, `api:access` |
+| Scopes | `openid`, `profile`, `email`, `offline_access`, `grok-cli:access`, `api:access` |
 | API base | `https://api.x.ai/v1` |
+
+## Sign in again after upgrading to 1.4
+
+Earlier versions did not ask for `grok-cli:access`, which every current client that uses a Grok plan
+requests. A refresh cannot add a scope, so a credential saved before 1.4 keeps the old ones until the
+user signs in again. If a request answers 403 on a paid plan, check `tokens.scope` first.
+
+xAI replaces the refresh token on every refresh. Two processes that refresh the same credential at
+the same moment can sign each other out.
 
 ## The client id is not really optional
 

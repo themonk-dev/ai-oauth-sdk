@@ -1,5 +1,5 @@
 ---
-title: OpenAI
+title: OpenAI (Codex)
 description: The flow the Codex CLI uses. Loopback on port 1455, plus a device flow that is not RFC 8628.
 icon: RiOpenaiFill
 ---
@@ -12,6 +12,12 @@ const client = createNodeAuthClient({
   clientId: publicClientIds[ProviderId.OpenAI],
 })
 ```
+
+<Callout title="Building something new? Start with chatgpt">
+  [`chatgpt`](/docs/providers/chatgpt) is the route OpenAI documents for third-party tools. This one
+  presents your app as the Codex CLI. Keep it for a machine with no local browser, for image
+  generation, or for driving Codex itself.
+</Callout>
 
 | Setting | Value |
 | --- | --- |
@@ -181,7 +187,6 @@ const api = createAuthenticatedFetch(client, { baseUrl: 'https://api.openai.com/
 
 ## Discovery disagrees
 
-OpenAI publishes a discovery document whose endpoints differ from the ones every shipped client
-actually uses. The descriptor carries the working values. If you build one with
-`providerFromDiscovery('https://auth.openai.com', ...)` you will get the documented ones, which is
-worth knowing before you debug why it behaves differently.
+OpenAI's discovery document describes the [`chatgpt`](/docs/providers/chatgpt) endpoints, not the ones
+Codex uses. `providerFromDiscovery('https://auth.openai.com', ...)` therefore gives you those, and the
+Codex client id does not work there.

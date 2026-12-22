@@ -159,6 +159,7 @@ export function useAuth(options: UseAuthOptions): UseAuthResult {
     extraAuthParams: clientOptions.extraAuthParams,
     stateTtlMs: clientOptions.stateTtlMs,
     expirySkewMs: clientOptions.expirySkewMs,
+    appName: clientOptions.appName,
     storageKey,
   })
 

@@ -139,7 +139,11 @@ export function manualReceiver(options: ManualReceiverOptions): CallbackReceiver
           )
         }
 
-        return { code: parsed.code, ...(parsed.state ? { state: parsed.state } : {}) }
+        return {
+          code: parsed.code,
+          ...(parsed.state ? { state: parsed.state } : {}),
+          ...(parsed.clientId ? { clientId: parsed.clientId } : {}),
+        }
       }
 
       /**

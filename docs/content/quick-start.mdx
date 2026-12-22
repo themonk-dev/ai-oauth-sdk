@@ -22,21 +22,15 @@ npm install -g @ai-oauth-sdk/cli
 ```
 
 ```bash
-ai-oauth-sdk login openai
-curl -H "Authorization: Bearer $(ai-oauth-sdk token openai)" \
-     -H "OpenAI-Beta: responses=experimental" \
-     "https://chatgpt.com/backend-api/codex/models?client_version=0.142.5"
+ai-oauth-sdk login chatgpt
+curl -H "Authorization: Bearer $(ai-oauth-sdk token chatgpt)" https://api.openai.com/v1/models
 ```
-
-Not `api.openai.com`: a ChatGPT sign-in opens the subscription surface, not the REST API. The
-`client_version` above is a snapshot of `codexClientVersion` in the descriptor, which
-`createAuthenticatedFetch` sends for you.
 
 `token` prints the bare token and nothing else, so command substitution stays clean. To keep it out
 of your shell history entirely, let the CLI pass it in the environment instead:
 
 ```bash
-ai-oauth-sdk exec openai -- ./deploy.sh   # arrives as $AI_OAUTH_SDK_TOKEN
+ai-oauth-sdk exec chatgpt -- ./deploy.sh   # arrives as $AI_OAUTH_SDK_TOKEN
 ```
 
 </Tab>
@@ -44,15 +38,15 @@ ai-oauth-sdk exec openai -- ./deploy.sh   # arrives as $AI_OAUTH_SDK_TOKEN
 <Tab value="Node">
 
 ```ts
-import { createNodeAuthClient, login, ProviderId, publicClientIds } from 'ai-oauth-sdk/node'
+import { createNodeAuthClient, login, ProviderId } from 'ai-oauth-sdk/node'
 
 // Picks a receiver, opens the browser, catches the callback, and stores the
 // tokens in ~/.ai-oauth-sdk/auth.json with mode 0600.
-await login(ProviderId.Claude, { clientId: publicClientIds[ProviderId.Claude] })
+await login(ProviderId.ChatGPT, { appName: 'My Assistant' })
 
 const client = createNodeAuthClient({
-  provider: ProviderId.Claude,
-  clientId: publicClientIds[ProviderId.Claude],
+  provider: ProviderId.ChatGPT,
+  appName: 'My Assistant',
 })
 
 const accessToken = await client.getAccessToken() // refreshes when near expiry
@@ -253,6 +247,6 @@ attached, and a 401 triggers one refresh and a replay. See [Using the token](/do
 <Cards>
   <Card title="Runtimes" href="/docs/runtimes" description="What each adapter gives you." />
   <Card title="Flows" href="/docs/flows" description="Loopback, popup, redirect, device code, paste." />
-  <Card title="Providers" href="/docs/providers" description="The eight built-ins, and your own." />
+  <Card title="Providers" href="/docs/providers" description="The nine built-ins, and your own." />
   <Card title="Reference" href="/docs/reference/auth-client" description="Every method on AuthClient." />
 </Cards>

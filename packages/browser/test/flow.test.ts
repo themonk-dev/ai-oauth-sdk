@@ -44,6 +44,8 @@ function expectPaste(resolution: BrowserFlowResolution): asserts resolution is E
  */
 const MATRIX: Array<[BuiltInProviderId, BrowserFlowResolution['flow'], BrowserFlowResolution['flow']]> = [
   ['openrouter', 'popup', 'popup'],
+  // Any loopback port, but only on 127.0.0.1, and this origin is localhost.
+  ['chatgpt', 'paste', 'paste'],
   // Claude and Gemini agree everywhere: a loopback origin is itself a
   // registered redirect for a client declaring `loopbackPort: 0`, and neither
   // client will complete a grant against an HTTPS one.

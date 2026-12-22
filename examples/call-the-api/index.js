@@ -1,6 +1,7 @@
 /**
  * The whole loop: sign in, then call the provider's API with the token.
  *
+ *   node index.js chatgpt
  *   node index.js openai
  *   node index.js claude
  *   node index.js gemini
@@ -18,7 +19,7 @@ import {
 } from '@ai-oauth-sdk/core'
 import { createNodeAuthClient, login } from '@ai-oauth-sdk/node'
 
-const providerId = process.argv[2] ?? 'openai'
+const providerId = process.argv[2] ?? 'chatgpt'
 
 /** What to ask each provider for, since their APIs differ. */
 const countModels = (body) => `${body.data?.length ?? 0} models available`
@@ -28,6 +29,7 @@ const whoami = (body) => `signed in as ${body.email ?? body.sub ?? 'unknown'}`
 const listCodexModels = (body) => `${extractCodexModelSlugs(body).length} models available`
 
 const REQUESTS = {
+  chatgpt: { path: '/models', describe: listCodexModels },
   claude: { path: '/models', describe: countModels },
   openrouter: { path: '/models', describe: countModels },
   xai: { path: '/models', describe: countModels },
