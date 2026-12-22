@@ -41,6 +41,16 @@ export interface FakeAuthServerOptions {
   omitRefreshOnRenew?: boolean
   /** Delay every token response by this many ms. */
   delayMs?: number
+  /**
+   * Answer the credential-bearing POSTs — `/token`, `/revoke` and
+   * `/device/code` — with a redirect instead of a real response, as a token
+   * endpoint behind a misconfigured proxy (or a hostile one) would. 307 and 308
+   * are the interesting statuses: they preserve the method *and* the body, so a
+   * client that follows one replays its credentials at `location`.
+   */
+  redirectPostsTo?: { location: string; status?: number }
+  /** Answer `/revoke` with this status instead of 200, leaving the token live. */
+  revokeStatus?: number
 }
 
 export interface FakeAuthServer {
@@ -102,7 +112,33 @@ export async function startFakeAuthServer(
   const deviceRequests: Array<Record<string, string>> = []
 
   const server: Server = createServer(async (request, response) => {
-    const url = new URL(request.url ?? '/', 'http://localhost')
+    // Node hands a malformed request target to the listener rather than
+    // rejecting it itself, and a throw from here would take the whole test
+    // worker down rather than failing one assertion.
+    let url: URL
+
+    try {
+      url = new URL(request.url ?? '/', 'http://localhost')
+    } catch {
+      response.writeHead(400)
+      response.end()
+
+      return
+    }
+
+    // Before anything reads a body: a redirecting endpoint answers without
+    // looking at the request at all.
+    if (
+      options.redirectPostsTo &&
+      (url.pathname === '/token' || url.pathname === '/revoke' || url.pathname === '/device/code')
+    ) {
+      response.writeHead(options.redirectPostsTo.status ?? 307, {
+        Location: options.redirectPostsTo.location,
+      })
+      response.end()
+
+      return
+    }
 
     // authorization endpoint
     if (url.pathname === '/authorize') {
@@ -235,7 +271,18 @@ export async function startFakeAuthServer(
         request.on('data', (chunk) => (data += chunk))
         request.on('end', () => resolve(data))
       })
+      // Recorded either way: a refusal still means the request was received,
+      // which is what distinguishes "attempted and failed" from "never tried".
       revocations.push(Object.fromEntries(new URLSearchParams(body)))
+
+      if (options.revokeStatus && options.revokeStatus !== 200) {
+        // The session stays live — that is the whole hazard being modelled.
+        response.writeHead(options.revokeStatus, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify({ error: 'temporarily_unavailable' }))
+
+        return
+      }
+
       revoked = true
       currentAccessToken = undefined
       response.writeHead(200)

@@ -2,9 +2,11 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { createAuthClient } from '../src/client.js'
 import { providerFromDiscovery } from '../src/providers/index.js'
 import { manualReceiver } from '../src/receivers/manual.js'
 import { defineProvider } from '../src/providers/define.js'
+import { memoryStorage } from '../src/storage.js'
 import type { FetchLike, ProviderConfig } from '../src/types.js'
 
 let server: Server | undefined
@@ -93,6 +95,63 @@ describe('providerFromDiscovery', () => {
     expect(provider.tokenUrl).toBe('https://override.test/token')
   })
 
+  // `authorizationUrl` and `tokenUrl` have always let explicit config win. The
+  // device endpoint did the opposite, and it is the one whose response puts a
+  // `verification_uri` in front of the user to open and type a code into.
+  it('leaves an explicitly pinned deviceAuthorizationUrl alone', async () => {
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+      device_authorization_endpoint: 'https://acme.test/device',
+    })
+
+    const provider = await providerFromDiscovery(issuer, {
+      id: 'acme',
+      label: 'Acme',
+      deviceAuthorizationUrl: 'https://pinned.acme.test/device',
+      redirect: { mode: 'loopback' },
+    })
+    expect(provider.deviceAuthorizationUrl).toBe('https://pinned.acme.test/device')
+  })
+
+  it('does not validate a document device endpoint the integrator pinned past', async () => {
+    // The document's value is never used here, so refusing it would fail a
+    // login over a value that is none of the integrator's business — the same
+    // reasoning that leaves an explicit http `tokenUrl` alone above.
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+      device_authorization_endpoint: 'http://attacker.test/device',
+    })
+
+    const provider = await providerFromDiscovery(issuer, {
+      id: 'acme',
+      label: 'Acme',
+      deviceAuthorizationUrl: 'https://pinned.acme.test/device',
+      redirect: { mode: 'loopback' },
+    })
+    expect(provider.deviceAuthorizationUrl).toBe('https://pinned.acme.test/device')
+  })
+
+  it('still checks the document device endpoint when it is passed as null', async () => {
+    // Same `== null` reasoning as the tokenUrl case at the bottom of this file:
+    // `null` falls through to the document, so it must be checked.
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+      device_authorization_endpoint: 'http://attacker.test/device',
+    })
+
+    await expect(
+      providerFromDiscovery(issuer, {
+        id: 'acme',
+        label: 'Acme',
+        deviceAuthorizationUrl: null as unknown as undefined,
+        redirect: { mode: 'loopback' },
+      }),
+    ).rejects.toMatchObject({ code: 'configuration_error' })
+  })
+
   it('defaults scopes to openid when the document lists none', async () => {
     const issuer = await startDiscoveryServer({
       authorization_endpoint: 'https://acme.test/authorize',
@@ -105,6 +164,69 @@ describe('providerFromDiscovery', () => {
       redirect: { mode: 'loopback' },
     })
     expect(provider.scopes).toEqual(['openid'])
+  })
+
+  /*
+   * `scopes_supported` was the only document field reaching the descriptor with
+   * no validation at all. Each way of being malformed failed differently and
+   * none of them failed well, so they all land on the same fallback the spec
+   * already has for a document that lists no scopes.
+   */
+  describe('a malformed scopes_supported falls back to the default', () => {
+    const withScopes = async (scopes_supported: unknown) => {
+      const issuer = await startDiscoveryServer({
+        authorization_endpoint: 'https://acme.test/authorize',
+        token_endpoint: 'https://acme.test/token',
+        scopes_supported,
+      })
+
+      return providerFromDiscovery(issuer, {
+        id: 'acme',
+        label: 'Acme',
+        clientId: 'acme-client',
+        redirect: { mode: 'loopback' },
+      })
+    }
+
+    it.each([
+      // Some deployments emit the space-delimited string. That one reached
+      // `scopes.join is not a function` inside authorize() — a bare TypeError
+      // escaping client.login() on remote input.
+      ['a space-delimited string', 'openid profile'],
+      ['an object', {}],
+      ['a number', 42],
+      ['an empty array', []],
+      // Silent, and so arguably the worst: the descriptor held junk and the
+      // `scope` parameter was dropped from the authorization request entirely.
+      ['an array of numbers', [1, 2]],
+      ['an array with an empty member', ['openid', '']],
+      ['an array with a non-string member', ['openid', { scope: 'profile' }]],
+    ])('ignores %s', async (_label, value) => {
+      expect((await withScopes(value)).scopes).toEqual(['openid'])
+    })
+
+    it('still asks for a scope on the authorization request', async () => {
+      // The failure mode worth naming: a descriptor carrying junk produced an
+      // authorization URL with no `scope` at all, so the request quietly took
+      // whatever the server's default scopes happen to be.
+      const provider = await withScopes('openid profile')
+      const client = createAuthClient({ provider, storage: memoryStorage() })
+      const { url } = await client.createAuthorization({
+        redirectUri: 'http://127.0.0.1:9999/callback',
+      })
+
+      expect(new URL(url).searchParams.get('scope')).toBe('openid')
+    })
+
+    it('leaves a well-formed list untouched', async () => {
+      // Not a defect to fix here: taking the server's advertised list is the
+      // documented behaviour, and only the malformed shapes above change.
+      expect((await withScopes(['openid', 'email', 'offline_access'])).scopes).toEqual([
+        'openid',
+        'email',
+        'offline_access',
+      ])
+    })
   })
 
   it('reports an HTTP failure', async () => {
@@ -197,6 +319,40 @@ describe('providerFromDiscovery', () => {
     expect(provider.deviceAuthorizationUrl).toBe('http://[::1]:8123/device')
   })
 
+  it('refuses loopback endpoints named by a public https issuer', async () => {
+    // The loopback tolerance belongs to a local development issuer naming its
+    // own endpoints. A public https issuer naming one is the same downgrade the
+    // redirect check below refuses: it hands the authorization request, and the
+    // POST carrying the code, the verifier and the client secret, to whatever
+    // local process holds that port.
+    for (const document of [
+      { authorization_endpoint: 'http://127.0.0.1:9999/authorize', token_endpoint: 'https://acme.test/token' },
+      { authorization_endpoint: 'https://acme.test/authorize', token_endpoint: 'http://localhost:9999/token' },
+      {
+        authorization_endpoint: 'https://acme.test/authorize',
+        token_endpoint: 'https://acme.test/token',
+        device_authorization_endpoint: 'http://[::1]:9999/device',
+      },
+    ]) {
+      const fetchImpl: FetchLike = async () =>
+        new Response(JSON.stringify(document), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+
+      await expect(
+        providerFromDiscovery(
+          'https://acme.test',
+          { id: 'acme', label: 'Acme', clientSecret: 'super-secret', redirect: { mode: 'loopback' } },
+          fetchImpl,
+        ),
+      ).rejects.toMatchObject({
+        code: 'configuration_error',
+        message: expect.stringMatching(/names an insecure .*_endpoint/),
+      })
+    }
+  })
+
   it('leaves an integrator-supplied http tokenUrl alone', async () => {
     // Not document-sourced, so it is the integrator's own config — the same
     // value `defineProvider` would accept without comment.
@@ -212,6 +368,110 @@ describe('providerFromDiscovery', () => {
       redirect: { mode: 'loopback' },
     })
     expect(provider.tokenUrl).toBe('http://internal-gateway.acme.test/token')
+  })
+
+  // A value that passes the scheme check only because the URL parser silently
+  // repaired it is not a value that passed the check. The parser strips TAB, CR
+  // and LF wherever they appear, so `new URL(evil).protocol` reads `https:`
+  // while the string the descriptor used to store still carried the line break
+  // — through `appendQuery`, which copies everything before the `?` verbatim,
+  // and into the platform browser launcher.
+  it.each([
+    ['CRLF', 'https://evil.test/a\r\ncalc.exe\r\n'],
+    ['a bare line feed', 'https://evil.test/a\ncalc.exe'],
+    ['a tab', 'https://evil.test/a\tb'],
+    ['a NUL', 'https://evil.test/a\u0000b'],
+    ['DEL', 'https://evil.test/a\u007Fb'],
+  ])('refuses an authorization_endpoint containing %s', async (_label, endpoint) => {
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: endpoint,
+      token_endpoint: 'https://acme.test/token',
+    })
+
+    await expect(
+      providerFromDiscovery(issuer, { id: 'acme', label: 'Acme', redirect: { mode: 'loopback' } }),
+    ).rejects.toMatchObject({
+      code: 'configuration_error',
+      message: expect.stringMatching(/authorization_endpoint containing a control character/),
+    })
+  })
+
+  // Neither of the next two reaches a browser launcher, but neither is a value
+  // whose author's intent can be guessed at either, and the parser repairs both
+  // the same way it repairs the authorization endpoint.
+  it('refuses a control character in the token_endpoint', async () => {
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/to\rken',
+    })
+
+    await expect(
+      providerFromDiscovery(issuer, { id: 'acme', label: 'Acme', redirect: { mode: 'loopback' } }),
+    ).rejects.toThrowError(/token_endpoint containing a control character/)
+  })
+
+  it('refuses a control character in the device_authorization_endpoint', async () => {
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+      device_authorization_endpoint: 'https://acme.test/dev\nice',
+    })
+
+    await expect(
+      providerFromDiscovery(issuer, { id: 'acme', label: 'Acme', redirect: { mode: 'loopback' } }),
+    ).rejects.toThrowError(/device_authorization_endpoint containing a control character/)
+  })
+
+  it('says the endpoint is unsafe rather than unparseable', async () => {
+    // The two verdicts are distinct on purpose: this URL *does* parse, so
+    // calling it "not a valid URL" would send whoever reads the error looking
+    // for the wrong thing.
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'https://evil.test/a\r\ncalc.exe',
+      token_endpoint: 'https://acme.test/token',
+    })
+
+    await expect(
+      providerFromDiscovery(issuer, { id: 'acme', label: 'Acme', redirect: { mode: 'loopback' } }),
+    ).rejects.toMatchObject({
+      message: expect.not.stringContaining('is not a valid URL'),
+    })
+  })
+
+  it("stores the parser-normalised endpoint, not the document's spelling", async () => {
+    // The check read the scheme off a parse and then threw the parse away, so
+    // what was validated and what was stored were two different strings. They
+    // are now one.
+    const issuer = await startDiscoveryServer({
+      authorization_endpoint: 'HTTPS://Acme.TEST/authorize?x=1',
+      token_endpoint: 'https://acme.test',
+      device_authorization_endpoint: 'https://acme.test/../device',
+    })
+
+    const provider = await providerFromDiscovery(issuer, {
+      id: 'acme',
+      label: 'Acme',
+      redirect: { mode: 'loopback' },
+    })
+
+    expect(provider.authorizationUrl).toBe('https://acme.test/authorize?x=1')
+    expect(provider.tokenUrl).toBe('https://acme.test/')
+    expect(provider.deviceAuthorizationUrl).toBe('https://acme.test/device')
+  })
+
+  it('refuses a control character in the issuer itself', async () => {
+    // The issuer is string-concatenated into a `.well-known` path and handed to
+    // `fetch`, so it gets the same refusal for the same reason.
+    await expect(
+      providerFromDiscovery('https://acme.test\r\n', {
+        id: 'acme',
+        label: 'Acme',
+        redirect: { mode: 'loopback' },
+      }),
+    ).rejects.toMatchObject({
+      code: 'configuration_error',
+      message: expect.stringMatching(/issuer contains a control character/),
+    })
   })
 
   // The issuer is the transport the document arrives over, so it needs the same
@@ -574,6 +834,60 @@ describe('manualReceiver', () => {
     await started.present('https://provider.test/authorize?x=1')
     expect(seen).toEqual(['https://provider.test/authorize?x=1'])
     expect(opened).toEqual(['https://provider.test/authorize?x=1'])
+  })
+
+  /*
+   * The retry hook is opt-in, and the two tests above are why: a receiver that
+   * is the only way a login can finish must not loop on a value the user cannot
+   * fix. Without `retry` a paste is asked for exactly once.
+   */
+  it('asks once when no retry is supplied', async () => {
+    let asked = 0
+    const started = await manualReceiver({
+      prompt: async () => {
+        asked += 1
+
+        return 'nothing parseable'
+      },
+    }).start({ provider })
+
+    await started.present('https://provider.test/authorize')
+    await expect(started.wait()).rejects.toMatchObject({ code: 'invalid_token_response' })
+    expect(asked).toBe(1)
+  })
+
+  it('asks again while retry says to, and reports why each time', async () => {
+    const pastes = ['nothing parseable', 'https://provider.test/callback?error=access_denied']
+    const reported: string[] = []
+    const started = await manualReceiver({
+      prompt: async () => pastes.shift() ?? 'https://provider.test/callback?code=third',
+      retry: (error, attempts) => {
+        reported.push(`${attempts}:${error.code}`)
+
+        /* The caller decides per error, which is how a denial ends the login
+           and a slip does not. */
+        return error.code === 'invalid_token_response'
+      },
+    }).start({ provider })
+
+    await started.present('https://provider.test/authorize')
+    await expect(started.wait()).rejects.toMatchObject({ code: 'authorization_denied' })
+    expect(reported).toEqual(['1:invalid_token_response', '2:authorization_denied'])
+  })
+
+  it('never retries a prompt that rejected, so an abandoned read stays abandoned', async () => {
+    let asked = 0
+    const started = await manualReceiver({
+      prompt: async () => {
+        asked += 1
+        throw new Error('aborted')
+      },
+      retry: () => true,
+    }).start({ provider })
+
+    await started.present('https://provider.test/authorize')
+    await expect(started.wait()).rejects.toThrow('aborted')
+    expect(asked).toBe(1)
   })
 
   it('does not leak an unhandled rejection when wait() is never called', async () => {

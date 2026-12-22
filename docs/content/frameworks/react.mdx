@@ -81,9 +81,23 @@ failing later.
 
 ## Store identity
 
-The store is rebuilt only when something that changes the client's behaviour changes: the provider,
-the client id, the redirect URI, the scopes, or the account key. Rebuilding it on every render
+The store is rebuilt only when something that identifies it changes: the provider, the client id,
+the redirect URI, the scopes, the account key, the extra auth params, the state TTL and expiry
+skew, or `storageKey`. All of these are compared by value, so an inline
+`extraAuthParams={{ prompt: 'consent' }}` does not rebuild the client. Rebuilding it on every render
 would drop in-flight flows and the token cache.
+
+The adapters (`storage`, `crypto` and `fetch`) are not on that list, because one built inline is a
+new object every render. So **a `storage` adapter is captured once and never re-read.** Swapping it
+alone keeps the previous user's client and tokens. If you scope storage per signed-in user, pass a
+`storageKey` that changes with them:
+
+```tsx
+const auth = useAuth({ provider, clientId, storage: storageFor(appUserId), storageKey: appUserId })
+```
+
+`accountKey` has the same effect, see [a multi-user app](/docs/recipes/multi-user). In development,
+changing `storage` while a session is held logs a warning if neither is set.
 
 Your callbacks are read through a ref, so `onSuccess` and `onError` stay current without joining
 that identity. You do not need to memoise them.

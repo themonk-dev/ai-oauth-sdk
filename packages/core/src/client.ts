@@ -1,7 +1,7 @@
 import { buildAuthorizationUrl, defaultRedirectUri } from './authorize.js'
 import { timingSafeEqual } from './compare.js'
 import { createDefaultCrypto, type CryptoAdapter } from './crypto/adapter.js'
-import { OAuthError } from './errors.js'
+import { isOAuthError, OAuthError } from './errors.js'
 import { createPkce, createRandomString } from './pkce.js'
 import {
   type ProviderLike,
@@ -19,8 +19,10 @@ import type {
   CallbackReceiver,
   CallbackResult,
   FetchLike,
+  LogoutResult,
   PendingAuthorization,
   ProviderConfig,
+  ReceiverContext,
   TokenSet,
 } from './types.js'
 
@@ -93,6 +95,41 @@ export interface DeviceLoginOptions {
 const TOKENS_PREFIX = 'tokens:'
 
 /**
+ * The origin a provider's tokens are minted at, which is what a stored record
+ * is stamped with and later compared against.
+ *
+ * The origin rather than the whole URL: a provider moving `/oauth/token` to
+ * `/v2/token` is a routine deployment and is still the same issuer, while a
+ * different origin never is. Unparseable yields `undefined`, so a descriptor
+ * with a malformed `tokenUrl` — which can never complete an exchange anyway —
+ * stamps nothing rather than stamping garbage.
+ */
+function tokenEndpointOriginOf(tokenUrl: string): string | undefined {
+  try {
+    return new URL(tokenUrl).origin
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Every reportable failure in this library is an `OAuthError`, but a revocation
+ * can also die on a `fetch` that never reached the provider — a DNS failure, a
+ * severed connection. Those arrive as whatever the runtime threw, so they are
+ * wrapped rather than dropped: a caller branching on `code` should not have to
+ * handle "or possibly some other thing".
+ */
+function asOAuthError(error: unknown): OAuthError {
+  if (isOAuthError(error)) {
+    return error
+  }
+
+  return new OAuthError('token_request_failed', String((error as Error)?.message ?? error), {
+    cause: error,
+  })
+}
+
+/**
  * The orchestrator.
  *
  * Three ways to use it, in increasing order of "I want it done for me":
@@ -114,11 +151,36 @@ export class AuthClient {
   readonly #redirectUri: string | undefined
   readonly #scopes: string[] | undefined
   readonly #extraAuthParams: Record<string, string> | undefined
+  /** Stamped onto everything this client persists. See {@link tokenEndpointOriginOf}. */
+  readonly #tokenEndpointOrigin: string | undefined
 
   /** Guarantees concurrent callers share one refresh instead of racing. */
   #refreshInFlight: Promise<TokenSet> | undefined
+  /** Same guarantee for the first read out of storage. */
+  #loadInFlight: Promise<TokenSet | undefined> | undefined
   #cachedTokens: TokenSet | undefined
   #tokensLoaded = false
+  /**
+   * Bumped by {@link logout}. A refresh that captured an earlier value has been
+   * disowned since it started, and must not write what it comes back with.
+   */
+  #generation = 0
+  /**
+   * Bumped by every commit to the cache.
+   *
+   * A storage read is not instant — SecureStore prompts for biometrics, a file
+   * read waits on the disk — and a login or logout completing during one is
+   * newer than whatever that read is about to hand back. The counter is how the
+   * read notices it was overtaken, so it can drop its stale result instead of
+   * writing it over the newer value.
+   */
+  #tokenEpoch = 0
+  /**
+   * Bumped by every {@link setTokens} and every {@link logout}, so a write that
+   * finishes knows whether something newer has replaced it. Reads do not count:
+   * a read finishing beside a write is older than the write.
+   */
+  #writeTicket = 0
 
   constructor(options: AuthClientOptions) {
     const overrides: Partial<ProviderConfig> = {}
@@ -131,7 +193,7 @@ export class AuthClient {
       overrides.clientSecret = options.clientSecret
     }
 
-    if (options.scopes) {
+    if (options.scopes?.length) {
       overrides.scopes = options.scopes
     }
 
@@ -161,6 +223,7 @@ export class AuthClient {
     this.#redirectUri = options.redirectUri
     this.#scopes = options.scopes
     this.#extraAuthParams = options.extraAuthParams
+    this.#tokenEndpointOrigin = tokenEndpointOriginOf(this.provider.tokenUrl)
     this.#registry = new AuthorizationRegistry({
       storage: this.#storage,
       ...(options.stateTtlMs !== undefined ? { ttlMs: options.stateTtlMs } : {}),
@@ -196,6 +259,7 @@ export class AuthClient {
     await this.#registry.create({
       state,
       provider: this.provider.id,
+      ...(this.#tokenEndpointOrigin ? { tokenEndpointOrigin: this.#tokenEndpointOrigin } : {}),
       redirectUri,
       ...(pkce ? { codeVerifier: pkce.verifier } : {}),
       ...(options.metadata ? { metadata: options.metadata } : {}),
@@ -207,7 +271,12 @@ export class AuthClient {
       redirectUri,
       state,
       ...(pkce ? { codeChallenge: pkce.challenge, codeChallengeMethod: pkce.method } : {}),
-      ...(options.scopes ?? this.#scopes ? { scopes: options.scopes ?? this.#scopes } : {}),
+      /* An empty array is not a scope list, it is the absence of one: falling
+         through to the provider's own scopes here is what keeps `scopes: []`
+         from quietly dropping the `scope` parameter altogether. */
+      ...((options.scopes ?? this.#scopes)?.length
+        ? { scopes: options.scopes ?? this.#scopes }
+        : {}),
       extraParams: { ...this.#extraAuthParams, ...options.extraParams },
     })
 
@@ -215,16 +284,40 @@ export class AuthClient {
   }
 
   /**
-   * True when `providerId` names this provider — its current id, or one it used
-   * to have.
+   * True when a record written under `providerId` belongs to this provider —
+   * its current id, or one it used to have.
    *
    * Renamed providers are still the same issuer, so a flow started under an old
-   * id has to keep completing across the upgrade that renamed it. This is the
-   * same allowance {@link AuthClient.#readRenamedTokens} makes for credentials
-   * stored under a previous key.
+   * id has to keep completing across the upgrade that renamed it, and a
+   * credential stored under one has to keep being found. This is the single
+   * test behind both allowances; {@link AuthClient.#readRenamedTokens} makes
+   * the storage half.
+   *
+   * The current id is taken on the name alone, because that key is this
+   * client's own. A *previous* id is not: it is a name the provider let go of,
+   * and anything can pick a shed name up — a descriptor built with
+   * `defineProvider({ id: 'anthropic' })`, or `ai-oauth-sdk login anthropic
+   * --token-url …` from the shipped CLI, which reserved the current ids and not
+   * the shed ones. Honouring such a record on the name alone hands a different
+   * issuer whatever the genuine one stored: a refresh token POSTed to their
+   * endpoint under our client id, or a live `code` and `code_verifier`
+   * exchanged there.
+   *
+   * So a previous id has to agree on the token endpoint as well. Records
+   * carrying no origin are the ones written by the version that still used the
+   * old id — exactly the rename this allowance exists for — and are accepted,
+   * which is also what keeps an upgrade from signing everybody out.
    */
-  #ownsProviderId(providerId: string): boolean {
-    return providerId === this.provider.id || (this.provider.previousIds ?? []).includes(providerId)
+  #ownsProviderId(providerId: string, tokenEndpointOrigin?: string): boolean {
+    if (providerId === this.provider.id) {
+      return true
+    }
+
+    if (!(this.provider.previousIds ?? []).includes(providerId)) {
+      return false
+    }
+
+    return tokenEndpointOrigin === undefined || tokenEndpointOrigin === this.#tokenEndpointOrigin
   }
 
   /**
@@ -255,8 +348,23 @@ export class AuthClient {
           },
         )
 
+        /* Only a `state` this client actually started a flow for is allowed to
+           reach the registry. `reject()` buffers the failure for a `waitFor`
+           that may not have arrived yet, and that buffer is a fixed-size FIFO
+           over every state at once — so an unauthenticated caller posting
+           `?error=…&state=<random>` to a public `/callback` a thousand times
+           evicts the buffered results of genuine logins, which then wait out
+           their timeout having already succeeded. The denial is the point: the
+           attacker needs no code, no secret and no valid state, only the URL.
+
+           The pending record is read, not consumed: a denial is not a
+           completion, and the flow's own timeout is what ends it. */
         if (parsed.state) {
-          this.#registry.reject(parsed.state, error)
+          const pending = await this.#registry.get(parsed.state)
+
+          if (pending && this.#ownsProviderId(pending.provider)) {
+            this.#registry.reject(parsed.state, error)
+          }
         }
 
         throw error
@@ -294,8 +402,16 @@ export class AuthClient {
       )
     }
 
+    /* Whether this call ever owned the `state`, and so whether a failure below
+       is this flow's news to report. An unknown `state` throws out of
+       `consume()` before this flips, which keeps a drive-by `?code=x&state=…`
+       out of the registry's buffer — the same eviction the error branch above
+       guards against, reached through the `catch`. */
+    let consumed = false
+
     try {
       const pending = await this.#registry.consume(state)
+      consumed = true
 
       /* Pending records are keyed by `state` alone, and one storage is
          routinely shared by every client an app builds — so a callback routed
@@ -312,7 +428,7 @@ export class AuthClient {
          that reached the wrong client must not be replayable at the right one.
          `consumeLatest` was provider-scoped from the start; this is the same
          rule on the `state`-keyed path. */
-      if (!this.#ownsProviderId(pending.provider)) {
+      if (!this.#ownsProviderId(pending.provider, pending.tokenEndpointOrigin)) {
         throw new OAuthError(
           'state_mismatch',
           `Pending authorization for state "${state}" belongs to provider ` +
@@ -336,7 +452,19 @@ export class AuthClient {
 
       return tokens
     } catch (error) {
-      this.#registry.reject(state, error)
+      /* `state_expired` is thrown after `consume()` has already deleted the
+         record, so `consumed` never flips even though the state was ours —
+         and only a record that existed can produce it, which makes it as good
+         an ownership proof as `consumed` itself. Without this the waiter on a
+         flow whose user sat too long at the consent screen is never settled
+         at all: `waitFor` installs no timer unless it was given one. */
+      const wasOurs =
+        consumed || (error instanceof OAuthError && error.code === 'state_expired')
+
+      if (wasOurs) {
+        this.#registry.reject(state, error)
+      }
+
       throw error
     }
   }
@@ -375,27 +503,48 @@ export class AuthClient {
    * recently started flow instead, with the caveats on `echoesState`. The
    * comparison itself is constant-time, because `callback.state` is attacker
    * controlled.
+   *
+   * `timeoutMs` and `signal` are both optional, and a login for a provider that
+   * presents a `state` waits as long as the caller wants it to. One that
+   * presents none cannot: see {@link AuthClient.#defaultTimeoutMs} for why it
+   * is given the pending record's TTL as a deadline instead.
    */
   async login(options: LoginOptions): Promise<TokenSet> {
-    const context = {
+    /* `presents` is not a hint the receiver may take or leave: this method
+       always calls `present()`, a few lines down and after nothing but a
+       `createAuthorization()`, so a callback that beats it to the port belongs
+       to nobody — the URL it would be answering has not been built yet, let
+       alone handed to a browser. Saying so is what lets a receiver refuse one
+       without also refusing every caller that drives `start()` alone. */
+    const context: ReceiverContext = {
       provider: this.provider,
+      presents: true,
       ...(options.openUrl ? { openUrl: options.openUrl } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     }
     const started = await options.receiver.start(context)
 
+    /* Both hoisted so the `finally` can tell an abandoned flow from a finished
+       one. See the cleanup there. */
+    let authorization: CreatedAuthorization | undefined
+    let completed = false
+
     try {
-      const authorization = await this.createAuthorization({
+      authorization = await this.createAuthorization({
         redirectUri: started.redirectUri,
         ...(options.scopes ? { scopes: options.scopes } : {}),
         ...(options.extraParams ? { extraParams: options.extraParams } : {}),
         ...(options.metadata ? { metadata: options.metadata } : {}),
       })
 
+      let callback: CallbackResult
+
       await started.present(authorization.url)
 
-      const deadline = this.#rejectOnSignal(options.signal, options.timeoutMs)
-      let callback: CallbackResult
+      const deadline = this.#rejectOnSignal(
+        options.signal,
+        options.timeoutMs ?? this.#defaultTimeoutMs(authorization.url),
+      )
 
       try {
         callback = await Promise.race([started.wait(), deadline.promise])
@@ -422,13 +571,30 @@ export class AuthClient {
         }
       }
 
-      return await this.completeAuthorization({
+      const tokens = await this.completeAuthorization({
         code: callback.code,
         state: authorization.state,
         ...(options.signal ? { signal: options.signal } : {}),
       })
+      completed = true
+
+      return tokens
     } finally {
       await started.close()
+
+      /* A login that ended any way other than with tokens left its pending
+         record behind: closing the receiver stopped listening, but the
+         `pending:` entry — PKCE verifier and redirect URI — and the
+         `pending-latest:` pointer to it both survived until the TTL expired
+         them, ten minutes by default. Cancelling with ctrl-C or letting the
+         timeout fire is the ordinary way to get here, so those records were
+         the common case rather than the rare one. On a successful login the
+         record is already consumed and this does not run at all. */
+      if (authorization && !completed) {
+        await this.#registry.delete(authorization.state).catch(() => {
+          /* Cleanup must not turn a cancelled login into a storage error. */
+        })
+      }
     }
   }
 
@@ -470,6 +636,48 @@ export class AuthClient {
     await this.setTokens(tokens)
 
     return tokens
+  }
+
+  /**
+   * A deadline for a login the caller gave none, or `undefined` to wait as long
+   * as the caller does.
+   *
+   * Only flows whose callbacks cannot be attributed get one. A receiver may not
+   * settle an attempt on a *failure* payload it cannot tie to the `state` it
+   * presented — any page or any app on the device can produce one of those, and
+   * taking it would cancel a live sign-in on demand. Where there is no `state`
+   * to tie it to, that leaves a genuine denial with nowhere to go: it is
+   * dropped, `wait()` never settles, and a caller who passed neither
+   * `timeoutMs` nor `signal` waits forever with `pending:<state>` — the live
+   * PKCE verifier in it — sitting in storage for the record's whole life. The
+   * popup receiver's close-poll covers it there; the React Native deep-link
+   * receiver has no such poll, so on OpenRouter it simply hung.
+   *
+   * The bound is the pending record's own TTL, ten minutes by default, because
+   * nothing is lost by stopping there: the record the exchange needs has
+   * expired by then, so a callback arriving later cannot be completed anyway.
+   * It is also long enough for a real person to sign in — the same window the
+   * flow already gives them — and when it fires, `login()`'s cleanup deletes
+   * the pending record rather than leaving the verifier at rest.
+   *
+   * Two shapes qualify, matching exactly what the receivers can compare on: a
+   * provider declaring `echoesState: false`, and an authorization URL that
+   * carries no `state` at all (OpenRouter's `buildAuthParams` strips it). A
+   * provider that echoes `state` is untouched — a denial from one still fails
+   * fast, because the receiver can prove it is ours.
+   */
+  #defaultTimeoutMs(authorizationUrl: string): number | undefined {
+    if (this.provider.echoesState !== false) {
+      try {
+        if (new URL(authorizationUrl).searchParams.has('state')) {
+          return undefined
+        }
+      } catch {
+        /* not a URL we can read; treat it as unattributable and bound it */
+      }
+    }
+
+    return this.#registry.ttlMs
   }
 
   /**
@@ -528,24 +736,48 @@ export class AuthClient {
     return `${TOKENS_PREFIX}${providerId}${this.#accountKey ? `:${this.#accountKey}` : ''}`
   }
 
-  async #readStoredTokens(): Promise<TokenSet | undefined> {
+  /**
+   * The credential record as three outcomes rather than two.
+   *
+   * "Nothing there" and "there but unreadable" are the same absence to anyone
+   * who only wants the tokens, and {@link AuthClient.#readStoredTokens} keeps
+   * treating them that way. But {@link AuthClient.refresh} has to tell them
+   * apart: a record that is *gone* is a sign-out another process performed,
+   * while a record that will not parse is a damaged file, and the two call for
+   * opposite responses — refuse the one, self-heal over the other.
+   */
+  async #readStoredRecord(): Promise<
+    { status: 'missing' } | { status: 'present'; tokens: TokenSet } | { status: 'unreadable' }
+  > {
     const stored =
       (await this.#storage.get(this.#tokenKey)) ?? (await this.#readRenamedTokens())
 
     if (!stored) {
-      return undefined
+      return { status: 'missing' }
     }
 
     try {
-      return JSON.parse(stored) as TokenSet
+      return { status: 'present', tokens: JSON.parse(stored) as TokenSet }
     } catch {
-      return undefined
+      return { status: 'unreadable' }
     }
+  }
+
+  async #readStoredTokens(): Promise<TokenSet | undefined> {
+    const record = await this.#readStoredRecord()
+
+    return record.status === 'present' ? record.tokens : undefined
   }
 
   /**
    * Finds tokens saved under an id this provider used to have, and moves them
    * to the current key so the lookup only happens once.
+   *
+   * Only a record {@link AuthClient.#ownsProviderId} vouches for is taken: a
+   * shed id is a name anyone can claim, and a credential minted somewhere else
+   * under that name must be left where it is rather than adopted, moved onto
+   * this provider's key and refreshed against this provider's endpoint. One
+   * that is refused is not deleted either — it is not ours to tidy.
    *
    * The move is best-effort: a storage backend that cannot delete, or throws on
    * write, still hands back the credential it found.
@@ -555,7 +787,7 @@ export class AuthClient {
       const key = this.#keyFor(previousId)
       const stored = await this.#storage.get(key)
 
-      if (!stored) {
+      if (!stored || !this.#ownsStoredTokens(stored, previousId)) {
         continue
       }
 
@@ -572,21 +804,101 @@ export class AuthClient {
     return null
   }
 
+  /**
+   * Whether a record found at `previousId`'s key is one this provider may
+   * adopt. Unparseable is not: it can never be used as a credential, and
+   * nothing is learned from it that would justify moving it.
+   */
+  #ownsStoredTokens(stored: string, previousId: string): boolean {
+    let record: TokenSet
+
+    try {
+      record = JSON.parse(stored) as TokenSet
+    } catch {
+      return false
+    }
+
+    return this.#ownsProviderId(previousId, record.tokenEndpointOrigin)
+  }
+
+  /**
+   * Publishes a value as the newest tokens this client knows about, and marks
+   * every read still in flight as overtaken. See {@link AuthClient.#tokenEpoch}.
+   */
+  #commitTokens(tokens: TokenSet | undefined): void {
+    this.#tokenEpoch++
+    this.#cachedTokens = tokens
+    this.#tokensLoaded = true
+  }
+
+  /**
+   * The cached tokens, reading storage once on first use.
+   *
+   * Concurrent callers share a single read, the same way concurrent refreshes
+   * share one refresh — ten parallel API calls on a cold client would otherwise
+   * fire ten storage reads, which on a backend that prompts for biometrics is
+   * ten prompts.
+   *
+   * The result is written back only if nothing was committed while it was in
+   * flight. A login landing mid-read is newer than the read, and overwriting it
+   * would strand the user unauthenticated for the life of the process — the
+   * cache would say "no tokens" and `#tokensLoaded` would stop anyone looking
+   * again. A logout landing mid-read is the same problem pointing the other
+   * way: the stale read would sign the user back in.
+   */
   async getTokens(): Promise<TokenSet | undefined> {
     if (this.#tokensLoaded) {
       return this.#cachedTokens
     }
 
-    this.#cachedTokens = await this.#readStoredTokens()
-    this.#tokensLoaded = true
+    if (this.#loadInFlight) {
+      return this.#loadInFlight
+    }
 
-    return this.#cachedTokens
+    const run = (async () => {
+      const epoch = this.#tokenEpoch
+      const stored = await this.#readStoredTokens()
+
+      if (this.#tokenEpoch !== epoch) {
+        return this.#cachedTokens
+      }
+
+      this.#commitTokens(stored)
+
+      return stored
+    })()
+
+    this.#loadInFlight = run
+
+    try {
+      return await run
+    } finally {
+      this.#loadInFlight = undefined
+    }
   }
 
+  /**
+   * Persists first, then commits to memory.
+   *
+   * The other order tells the caller the write failed while leaving the client
+   * authenticated in memory — and with a provider that rotates refresh tokens,
+   * the rotated one would then exist only in memory and die with the process.
+   *
+   * The record is stamped with the endpoint it belongs to, which is what lets a
+   * later client tell a credential this provider minted from one that merely
+   * sits under a name it answers to; see {@link AuthClient.#ownsProviderId}.
+   */
   async setTokens(tokens: TokenSet): Promise<void> {
-    this.#cachedTokens = tokens
-    this.#tokensLoaded = true
-    await this.#storage.set(this.#tokenKey, JSON.stringify(tokens))
+    const record: TokenSet = this.#tokenEndpointOrigin
+      ? { ...tokens, tokenEndpointOrigin: this.#tokenEndpointOrigin }
+      : tokens
+    const ticket = ++this.#writeTicket
+
+    await this.#storage.set(this.#tokenKey, JSON.stringify(record))
+
+    if (this.#writeTicket === ticket) {
+      this.#commitTokens(record)
+    }
   }
 
   /** True when a token exists and has not passed the renewal window. */
@@ -634,11 +946,23 @@ export class AuthClient {
    * that rotate refresh tokens the loser's token is already dead — so take the
    * stored one if it is usable. `#refreshInFlight` covers in-process
    * concurrency; this covers the cross-process case, which no promise can.
+   *
+   * That same re-read is also how a sign-out performed elsewhere is honoured.
+   * A record that has gone missing while this client holds tokens in memory is
+   * a deletion rather than an absence — in-memory tokens only ever come from
+   * reading the record or from `setTokens()`, which writes before it returns,
+   * so the record demonstrably existed — and refreshing on the token still in
+   * memory would write a brand new credential back over the sign-out. Every
+   * later process would then read a session the user ended, which is the one
+   * thing `logout()` has to be able to promise. A sign-out on this client that
+   * lands mid-flight wins too: see {@link AuthClient.#assertNotSignedOut}.
    */
   async refresh(options: { signal?: AbortSignal } = {}): Promise<TokenSet> {
     if (this.#refreshInFlight) {
       return this.#refreshInFlight
     }
+
+    const generation = this.#generation
 
     const run = (async () => {
       const tokens = await this.getTokens()
@@ -647,26 +971,74 @@ export class AuthClient {
         throw new OAuthError('refresh_failed', `No tokens stored for "${this.provider.id}".`)
       }
 
-      const stored = await this.#readStoredTokens()
+      const record = await this.#readStoredRecord()
+      this.#assertNotSignedOut(generation)
+
+      /* The record is gone, and we are holding what used to be in it: another
+         process ran `logout()`. Refreshing here would mint a new access and
+         refresh token and `setTokens()` would put the credential file back,
+         undoing a sign-out that has already happened — so the cache is dropped
+         and the caller is told to sign in again instead.
+
+         Only a *missing* record counts. One that will not parse is a damaged
+         file, not a decision, and failing closed on it would turn today's
+         quiet self-heal — refresh, rewrite, carry on — into a forced login. */
+      if (record.status === 'missing') {
+        this.#commitTokens(undefined)
+
+        throw new OAuthError(
+          'refresh_failed',
+          `The stored credential for "${this.provider.id}" was removed while this ` +
+            'client was holding it, which is what signing out elsewhere looks ' +
+            'like. Refusing to refresh it back into existence. Sign in again.',
+        )
+      }
+
+      const stored = record.status === 'present' ? record.tokens : undefined
 
       if (
         stored &&
         stored.accessToken !== tokens.accessToken &&
         !isExpired(stored, this.#expirySkewMs)
       ) {
-        this.#cachedTokens = stored
-        this.#tokensLoaded = true
+        this.#commitTokens(stored)
 
         return stored
       }
 
-      const refreshed = await refreshTokens({
-        provider: this.provider,
-        clientId: this.#clientId,
-        tokens,
-        fetchImpl: this.#fetch,
-        ...(options.signal ? { signal: options.signal } : {}),
-      })
+      let refreshed: TokenSet
+
+      try {
+        refreshed = await refreshTokens({
+          provider: this.provider,
+          clientId: this.#clientId,
+          tokens,
+          fetchImpl: this.#fetch,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+      } catch (error) {
+        /* The read above is a snapshot taken before the request; another
+           process can rotate the credential while this one is on the wire, and
+           with a provider that rotates, that is exactly what kills the token we
+           posted. So look once more before failing, rather than reporting a
+           dead session while the store holds a working token. */
+        const latest = await this.#readStoredTokens().catch(() => undefined)
+
+        if (
+          latest &&
+          latest.accessToken !== tokens.accessToken &&
+          !isExpired(latest, this.#expirySkewMs)
+        ) {
+          this.#assertNotSignedOut(generation)
+          this.#commitTokens(latest)
+
+          return latest
+        }
+
+        throw error
+      }
+
+      this.#assertNotSignedOut(generation)
       await this.setTokens(refreshed)
 
       return refreshed
@@ -677,8 +1049,42 @@ export class AuthClient {
     try {
       return await run
     } finally {
-      this.#refreshInFlight = undefined
+      /* Only if it is still ours: `logout()` drops the slot, so a refresh
+         started after the sign-out owns it by the time this one settles. */
+      if (this.#refreshInFlight === run) {
+        this.#refreshInFlight = undefined
+      }
     }
+  }
+
+  /**
+   * Fails a refresh that was signed out from under it.
+   *
+   * `logout()` clears the cache and deletes the record, but a token request
+   * already dispatched cannot be recalled, and a rotating provider answers it
+   * with a fresh access *and* refresh token a round trip later. Writing that
+   * would put the session back — in memory and on disk, so the next process
+   * over the same store reads a credential the user signed out of, and nothing
+   * downstream ever heals it. Under `{ revoke: true }` it is worse than a
+   * stale record: the revocation went to the token the response has just
+   * replaced, and RFC 7009 §2.1 only *recommends* that revoking one of a pair
+   * cascades to the other, so on a provider that rotates without cascading the
+   * new token stays live at the provider as well as on disk.
+   *
+   * Rejecting rather than returning the token is the same decision as not
+   * writing it: a caller must not be handed a credential this client has
+   * disowned. `aborted` because that is what it is — the caller's own
+   * `logout()` cancelled the work, exactly as a `signal` would have.
+   */
+  #assertNotSignedOut(generation: number): void {
+    if (generation === this.#generation) {
+      return
+    }
+
+    throw new OAuthError(
+      'aborted',
+      `Refresh for "${this.provider.id}" was discarded: the session was signed out while it ran.`,
+    )
   }
 
   /**
@@ -699,7 +1105,12 @@ export class AuthClient {
    * Revokes a token at the provider (RFC 7009).
    *
    * Revoking the refresh token is what ends the session; revoking only the
-   * access token leaves this client able to mint a new one.
+   * access token leaves this client able to mint a new one. So the refresh
+   * token is what goes by default, and the access token only where the stored
+   * set has no refresh token to send — a device-flow-less provider, a grant
+   * issued without `offline_access`, a set whose refresh token was dropped on
+   * a renewal. Revoking the weaker credential is a smaller promise than
+   * revoking the stronger one, but it is a real one; sending nothing was not.
    *
    * This talks to the provider and nothing else — the local token stays in
    * storage, so `isAuthenticated()` keeps returning true until you clear it.
@@ -730,19 +1141,86 @@ export class AuthClient {
    * Pass `{ revoke: true }` to also tell the provider, where it supports it.
    * Local state is cleared either way — a failed revocation must not leave the
    * user apparently still signed in.
+   *
+   * Everything this provider reads on the way in is cleared on the way out:
+   *
+   * - Previous ids too, or a renamed provider's old key is migrated back on the
+   *   next read. They go first and each stands alone, so a backend that throws
+   *   on one does not strand the rest. The current key's delete is left to
+   *   propagate: a storage that cannot clear it is a failed sign-out.
+   * - A refresh already in flight is disowned, and its result is discarded.
+   * - A half-finished login is dropped with its verifier. The pending pointer
+   *   is per provider, not per account, so another account's in-flight login
+   *   for the same provider has to be restarted.
+   *
+   * The revocation outcome is returned rather than thrown, because both ways it
+   * can come up short are silent: most providers declare no revocation endpoint
+   * at all, and one that does can refuse.
    */
-  async logout(options: { revoke?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-    if (options.revoke && this.provider.revocationUrl) {
-      try {
-        await this.revoke(options.signal ? { signal: options.signal } : {})
-      } catch {
-        /* fall through — clearing local tokens still has to happen */
+  async logout(
+    options: { revoke?: boolean; signal?: AbortSignal } = {},
+  ): Promise<LogoutResult> {
+    /* Before the revocation, not after: that is a network round trip, and a
+       refresh landing inside it must not write its rotated token back. */
+    this.#generation++
+    this.#writeTicket++
+    this.#refreshInFlight = undefined
+
+    let revocation: LogoutResult['revocation'] = 'not-requested'
+    let revocationError: OAuthError | undefined
+
+    if (options.revoke) {
+      if (!this.provider.revocationUrl) {
+        revocation = 'unsupported'
+      } else if (!(await this.getTokens().catch(() => undefined))) {
+        /*
+         * `revoke()` early-returns with nothing stored, so no request is made.
+         * Reporting that as `revoked` would restate the bug this result exists
+         * to fix — a caller gating on "did the token die" reading success from
+         * a call that posted nothing.
+         *
+         * The read cannot be allowed to throw: a locked keychain or an
+         * unreadable credential file would escape `logout()` before anything
+         * was cleared, which is exactly the "apparently still signed in" state
+         * this method promises never to leave behind. An unreadable store is
+         * reported as nothing to revoke, and the clear below still runs.
+         */
+        revocation = 'nothing-to-revoke'
+      } else {
+        try {
+          await this.revoke(options.signal ? { signal: options.signal } : {})
+          revocation = 'revoked'
+        } catch (error) {
+          /* fall through — clearing local tokens still has to happen */
+          revocation = 'failed'
+          revocationError = asOAuthError(error)
+        }
       }
     }
 
-    this.#cachedTokens = undefined
-    this.#tokensLoaded = true
+    this.#commitTokens(undefined)
+
+    for (const previousId of this.provider.previousIds ?? []) {
+      try {
+        await this.#storage.delete(this.#keyFor(previousId))
+      } catch {
+        /* one unclearable old key must not leave the others behind */
+      }
+    }
+
     await this.#storage.delete(this.#tokenKey)
+
+    /* Best-effort, like the cleanup on the login abort path: this method
+       promises local state is cleared either way, and a storage fault on the
+       pending pointer must not turn a sign-out that already deleted the token
+       into a rejection. */
+    await this.#registry.deleteLatest(this.provider.id).catch(() => {})
+
+    return {
+      signedOut: true,
+      revocation,
+      ...(revocationError ? { revocationError } : {}),
+    }
   }
 }
 

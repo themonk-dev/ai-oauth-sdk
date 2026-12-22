@@ -1,6 +1,7 @@
 import { OAuthError } from '../errors.js'
 import type { FetchLike, ProviderConfig, ProviderInput } from '../types.js'
 import { defineProvider } from './define.js'
+import { azureAiPreviousIds } from './azure-ai.js'
 import { claude } from './claude.js'
 import { githubCopilot } from './github-copilot.js'
 import { gemini } from './gemini.js'
@@ -42,6 +43,30 @@ export const providers = {
 export type BuiltInProviderId = keyof typeof providers
 
 /**
+ * Every id the built-ins answer to: the current ones, plus the ones they have
+ * shed and still honour through `previousIds`.
+ *
+ * `providers` is keyed by current id alone, so `id in providers` reads as "is
+ * this name taken?" and answers no for `anthropic`, `google` and `microsoft` —
+ * names `claude`, `gemini` and `azureAi` still accept a stored credential and a
+ * started flow under. Anything reserving a name has to consult this instead:
+ * the CLI refusing to point a built-in at endpoints of your own is not doing
+ * its job if `login anthropic --token-url …` walks straight past it, since the
+ * tokens that descriptor writes are the ones `claude` reads.
+ *
+ * Consult it for the same reason before you `defineProvider()` an id of your
+ * own. Defining one is not refused — a built-in's *current* id is not refused
+ * either, that being how you point one at a staging endpoint — but a provider
+ * of yours sharing a shed name is a collision, not a rename, and is treated as
+ * one.
+ */
+export const reservedProviderIds: ReadonlySet<string> = new Set<string>([
+  ...Object.keys(providers),
+  ...Object.values(providers).flatMap((provider) => provider.previousIds ?? []),
+  ...azureAiPreviousIds,
+])
+
+/**
  * The same ids, under names you can autocomplete. Every value is the plain
  * kebab-case string, so `ProviderId.GitHubCopilot` and `'github-copilot'` are
  * interchangeable and a custom id is still just a string.
@@ -79,6 +104,36 @@ export function isProviderConfig(value: unknown): value is ProviderConfig {
 }
 
 /**
+ * Drops keys that are present but hold `undefined`.
+ *
+ * An object spread copies a key that exists with value `undefined` just as
+ * eagerly as one holding a real value, so `{ ...base, ...overrides }` lets
+ * `{ scopes: undefined }` erase what `base` had. That shape is not exotic —
+ * `resolveProvider('claude', { scopes: config.scopes })` produces it whenever
+ * the config file leaves `scopes` unset, and every optional field read out of
+ * parsed JSON or a CLI flag behaves the same way. An absent value means "I have
+ * no opinion", which is what the built-in is for; only a real value is an
+ * override.
+ *
+ * Declared as returning `T` rather than the `Partial<T>` it literally produces.
+ * Every call here spreads the result over a complete base of the same shape, so
+ * the keys it drops are supplied by that base; saying `Partial<T>` instead only
+ * pushes `string | undefined` into `extraAuthParams`, whose values cannot be
+ * undefined for the very reason that this function just removed them.
+ */
+function definedOnly<T extends object>(source: T | undefined): T {
+  const result: Record<string, unknown> = {}
+
+  for (const [key, value] of Object.entries(source ?? {})) {
+    if (value !== undefined) {
+      result[key] = value
+    }
+  }
+
+  return result as T
+}
+
+/**
  * Resolves a provider id or inline config into a full descriptor, applying any
  * per-call overrides (`clientId`, `scopes`, custom endpoints).
  */
@@ -89,9 +144,28 @@ export function resolveProvider(
   let base: ProviderConfig
 
   if (isProviderConfig(provider)) {
-    base = provider
+    // Through `defineProvider`, not verbatim. TypeScript makes an inline
+    // descriptor state `usePkce`/`pkceMethod`/`tokenRequest`, but a JavaScript
+    // caller — or one building the descriptor out of a JSON config file — does
+    // not, and taking it as-is left `usePkce` undefined: PKCE silently off, for
+    // a provider that never asked to opt out. It is idempotent on a descriptor
+    // that already came from `defineProvider`, and `...input` spreads after the
+    // defaults, so an explicit `usePkce: false` still wins.
+    base = defineProvider(provider)
   } else {
-    const found = (providers as Record<string, ProviderConfig | undefined>)[provider]
+    // `Object.hasOwn` rather than a bare index read, because `providers` is a
+    // plain object literal and a bare read walks its prototype. Without this,
+    // `resolveProvider('constructor')` — or `'toString'`, `'valueOf'`,
+    // `'__proto__'` — finds something inherited from `Object.prototype`, which
+    // is truthy, so the `unknown_provider` throw below is skipped and the
+    // caller is handed a descriptor with `id: undefined` and
+    // `authorizationUrl: undefined` instead. An id is a string that reaches
+    // here from config files, CLI flags and URL segments, so it is not
+    // necessarily one this library chose; every name that is not a built-in
+    // must fail the same way `'nope'` does.
+    const found = Object.hasOwn(providers, provider)
+      ? (providers as Record<string, ProviderConfig | undefined>)[provider]
+      : undefined
 
     if (!found) {
       throw new OAuthError(
@@ -104,17 +178,36 @@ export function resolveProvider(
     base = found
   }
 
+  // Every level of the merge is filtered, not just the top one: a
+  // `{ redirect: { mode: 'loopback', loopbackPort: config.port } }` override
+  // with `config.port` unset would otherwise delete the built-in's port the
+  // same way.
+  //
+  // Filtering drops an `undefined` scope list but not an empty one, so `scopes`
+  // is settled separately below.
   const merged: ProviderConfig = {
     ...base,
-    ...overrides,
-    redirect: { ...base.redirect, ...overrides.redirect },
-    extraAuthParams: { ...base.extraAuthParams, ...overrides.extraAuthParams },
-    tokenRequest: { ...base.tokenRequest, ...overrides.tokenRequest },
+    ...definedOnly(overrides),
+    redirect: { ...base.redirect, ...definedOnly(overrides.redirect) },
+    extraAuthParams: { ...base.extraAuthParams, ...definedOnly(overrides.extraAuthParams) },
+    tokenRequest: { ...base.tokenRequest, ...definedOnly(overrides.tokenRequest) },
+    // `defineProvider` already defaults these, but it is not the only way a
+    // descriptor gets here: a cast, or a plain-JavaScript caller, reaches this
+    // function having never been through it. Every client construction does pass
+    // through here, so PKCE is defaulted on at the one point that sees them all.
+    // Still `??`, so an explicit `false` on either side is honoured.
+    usePkce: overrides.usePkce ?? base.usePkce ?? true,
+    pkceMethod: overrides.pkceMethod ?? base.pkceMethod ?? 'S256',
   }
 
-  if (overrides.scopes?.length) {
-    merged.scopes = overrides.scopes
-  }
+  /* The spread above has already copied `overrides.scopes`, empty array
+     included, so this is the line that makes an empty override a no-op rather
+     than a way to silently ask for no scopes at all. A caller passing `[]`
+     means "I am not overriding these", not "strip the ones the descriptor
+     declares" — the latter would emit an authorize URL with no `scope`
+     parameter and let the authorization server pick whatever default it likes.
+     A *base* descriptor with no scopes (OpenRouter) still emits none. */
+  merged.scopes = overrides.scopes?.length ? overrides.scopes : base.scopes
 
   return merged
 }
@@ -123,8 +216,15 @@ interface DiscoveryDocument {
   authorization_endpoint?: string
   token_endpoint?: string
   device_authorization_endpoint?: string
-  scopes_supported?: string[]
+  /**
+   * Typed as `unknown` on purpose. The other three are checked before use, and
+   * this one is remote JSON just the same — declaring it `string[]` would be a
+   * promise this module cannot keep, and the `readDiscoveredScopes` guard below would
+   * read as redundant when it is the only thing making the type true.
+   */
+  scopes_supported?: unknown
 }
+
 
 /**
  * Hosts that RFC 8252 treats as loopback. Traffic to them never leaves the
@@ -132,6 +232,13 @@ interface DiscoveryDocument {
  * authorization server on `http://127.0.0.1:<port>` is the normal case.
  */
 const loopbackHosts = new Set(['127.0.0.1', '[::1]', 'localhost'])
+
+/**
+ * C0 controls and DEL. Nothing legitimate in a URL is written with one — the
+ * syntax reserves percent-encoding for exactly this — so their presence is
+ * always either corruption or an attempt to smuggle a line break somewhere.
+ */
+const CONTROL_CHARACTERS = /[\u0000-\u001F\u007F]/
 
 /**
  * The one rule, shared by every URL in a discovery exchange. It returns a
@@ -157,24 +264,58 @@ function isLoopbackUrl(value: string): boolean {
   }
 }
 
-function classifyDiscoveryUrl(value: string): 'ok' | 'unparseable' | 'insecure' {
+/**
+ * The verdict carries the parser's own `href` on success, because reading the
+ * scheme off a parse and then throwing that parse away is how a validated value
+ * and a *stored* value come to differ.
+ *
+ * They differed here. The WHATWG parser strips TAB, CR and LF from a URL
+ * wherever they appear — silently, as a repair — so
+ * `https://evil.test/a\r\ncalc.exe` parses with `protocol` `https:` and passes
+ * every check below, while the raw string, which is what was stored, still
+ * carries the line break. `appendQuery` copies everything before the `?`
+ * verbatim, so the descriptor hands that string on intact, and on Windows the
+ * browser launcher used to splice it into a `cmd.exe` command line where a CR
+ * or LF ends one command and begins the next.
+ *
+ * Both halves of that are now closed, and both are worth keeping. The launcher
+ * no longer goes near a shell, and a value that only looks clean because the
+ * parser rewrote it is refused rather than repaired: a document that names an
+ * endpoint containing a control character is not a document whose author's
+ * intent we can guess at. `'unsafe'` is a separate verdict from `'unparseable'`
+ * precisely because the URL does parse — saying "not a valid URL" about a
+ * string the parser accepted would send whoever reads the error looking for the
+ * wrong thing.
+ */
+type DiscoveryUrlVerdict =
+  | { verdict: 'ok'; href: string }
+  | { verdict: 'unparseable' }
+  | { verdict: 'insecure' }
+  | { verdict: 'unsafe' }
+
+function classifyDiscoveryUrl(value: string): DiscoveryUrlVerdict {
+  // Before the parse, not after: after it, the evidence is gone.
+  if (CONTROL_CHARACTERS.test(value)) {
+    return { verdict: 'unsafe' }
+  }
+
   let parsed: URL
 
   try {
     parsed = new URL(value)
   } catch {
-    return 'unparseable'
+    return { verdict: 'unparseable' }
   }
 
   if (parsed.protocol === 'https:') {
-    return 'ok'
+    return { verdict: 'ok', href: parsed.href }
   }
 
   if (parsed.protocol === 'http:' && loopbackHosts.has(parsed.hostname)) {
-    return 'ok'
+    return { verdict: 'ok', href: parsed.href }
   }
 
-  return 'insecure'
+  return { verdict: 'insecure' }
 }
 
 /**
@@ -188,30 +329,116 @@ function classifyDiscoveryUrl(value: string): 'ok' | 'unparseable' | 'insecure' 
  * an `http` `token_endpoint` would have us POST refresh tokens and the client
  * secret in cleartext for the entire life of the descriptor, silently. And the
  * `authorization_endpoint` is the only remotely-supplied string that reaches the
- * platform browser launcher, where a `%VAR%` in it is expanded by cmd.exe on
- * Windows.
+ * platform browser launcher.
+ *
+ * The return value is the point as much as the throw. What goes into the
+ * descriptor is the URL parser's `href`, not the string the document happened
+ * to spell it with, so the value that was checked and the value that is carried
+ * for the life of that descriptor are the same value. Anything less means the
+ * check is being performed on a string nobody afterwards uses.
  *
  * The message names the field and the offending value, because the failure
  * surfaces at client construction time far from whoever runs the discovery
  * endpoint.
+ *
+ * The loopback tolerance is inherited only when the issuer was itself loopback,
+ * for the reason {@link assertSecureDiscoveryResponse} spells out: a local
+ * development server naming its own `http://127.0.0.1:<port>` endpoints is
+ * ordinary, but a public `https` issuer naming one is not — it would point the
+ * authorization request, or the POST carrying the code, the PKCE verifier and
+ * the client secret, at whatever local process happens to hold that port.
+ * What comes back is the *parsed* URL, not the string that was handed in, and
+ * the caller stores that. It looks like pointless churn — the two are equal for
+ * every well-formed endpoint — but they are not equal in the case that matters.
+ * The WHATWG parser strips CR, LF and TAB from its input before parsing, so
+ * `new URL("https://evil.test/a\r\ncalc\r\n")` reports `protocol: "https:"` and
+ * an `href` of `"https://evil.test/acalc"`: the check above passes on a string
+ * that is not the one the raw value would produce. Keeping the raw value would
+ * mean validating one string and using another — and the one being used flows
+ * into `buildAuthorizationUrl`, which copies everything before the first `?`
+ * verbatim, and from there onto a `cmd.exe` command line on Windows, where a
+ * bare newline separates commands. Returning the parsed form makes "what was
+ * checked" and "what is used" the same bytes, which is the only property that
+ * actually holds the guarantee up.
+ *
+ * The cost is that legitimate endpoints are normalised on the way through — a
+ * bare origin gains its trailing `/`, an uppercase host is lowercased, a
+ * default port is dropped. That is the URL every HTTP client would have
+ * resolved the value to anyway, so it changes no request that was going to
+ * work.
  */
-function assertSecureDiscoveredEndpoint(field: string, value: string, source: string): void {
-  const verdict = classifyDiscoveryUrl(value)
+function normalizeDiscoveredEndpoint(
+  field: string,
+  value: string,
+  source: string,
+  issuer: string,
+): string {
+  let outcome = classifyDiscoveryUrl(value)
 
-  if (verdict === 'unparseable') {
+  if (outcome.verdict === 'ok' && isLoopbackUrl(value) && !isLoopbackUrl(issuer)) {
+    outcome = { verdict: 'insecure' }
+  }
+
+  if (outcome.verdict === 'unparseable') {
     throw new OAuthError(
       'configuration_error',
       `Discovery document at ${source} has a ${field} that is not a valid URL: "${value}".`,
     )
   }
 
-  if (verdict === 'insecure') {
+  if (outcome.verdict === 'unsafe') {
+    throw new OAuthError(
+      'configuration_error',
+      `Discovery document at ${source} has a ${field} containing a control character. ` +
+        'Control characters are not allowed in an endpoint: the URL parser strips tab, carriage ' +
+        'return and line feed rather than rejecting them, so such a value would pass every ' +
+        'check here and still reach the browser launcher with the line break intact.',
+    )
+  }
+
+  if (outcome.verdict === 'insecure') {
     throw new OAuthError(
       'configuration_error',
       `Discovery document at ${source} names an insecure ${field}: "${value}". ` +
-        'Endpoints taken from a discovery document must use https, except on loopback.',
+        'Endpoints taken from a discovery document must use https — or loopback, if that is ' +
+        'where the issuer already was.',
     )
   }
+
+  return outcome.href
+}
+
+/**
+ * Reads `scopes_supported`, or reports that it is unusable.
+ *
+ * Every other value lifted out of a discovery document is scheme-checked before
+ * it reaches the descriptor; this one reached it untouched, and each way of
+ * being wrong failed badly in its own way. A deployment emitting the
+ * space-delimited string `"openid profile"` — which some do — got as far as
+ * `scopes.join is not a function` thrown out of `authorize()`, a bare
+ * `TypeError` escaping `client.login()` on remote input. `{}` or a number was
+ * worse for being quiet: the descriptor carried the junk, `authorize()` found
+ * no length on it and omitted the `scope` parameter altogether, so the request
+ * silently asked for whatever the server's default scopes happen to be. And
+ * `[1, 2]` produced `scope=1+2`.
+ *
+ * So: a non-empty array of non-empty strings, or nothing, in which case the
+ * caller falls back to the same `['openid']` a document listing no scopes at
+ * all already gets. One bad element rejects the list rather than being filtered
+ * out — a document this wrong is not one to take a partial reading from.
+ *
+ * A well-formed list is still used as-is. Asking for everything the server
+ * advertises is a design question and not this function's to reopen; it is what
+ * the docs describe and what integrators already rely on.
+ */
+function readDiscoveredScopes(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) {
+    return undefined
+  }
+
+  return value.every((scope) => typeof scope === 'string' && scope.length > 0)
+    ? (value as string[])
+    : undefined
 }
 
 /**
@@ -235,9 +462,9 @@ function assertSecureDiscoveredEndpoint(field: string, value: string, source: st
  * the endpoints are theirs, not a remote party's.
  */
 function assertSecureIssuer(issuer: string): void {
-  const verdict = classifyDiscoveryUrl(issuer)
+  const outcome = classifyDiscoveryUrl(issuer)
 
-  if (verdict === 'unparseable') {
+  if (outcome.verdict === 'unparseable') {
     throw new OAuthError(
       'configuration_error',
       `Discovery issuer is not a valid URL: "${issuer}". ` +
@@ -245,7 +472,18 @@ function assertSecureIssuer(issuer: string): void {
     )
   }
 
-  if (verdict === 'insecure') {
+  // The issuer is string-concatenated into a `.well-known` path and handed to
+  // `fetch`, so it gets the same refusal its document's endpoints do rather
+  // than being left to the parser's silent repair.
+  if (outcome.verdict === 'unsafe') {
+    throw new OAuthError(
+      'configuration_error',
+      `Discovery issuer contains a control character: "${issuer}". ` +
+        'Control characters are not allowed in an issuer URL.',
+    )
+  }
+
+  if (outcome.verdict === 'insecure') {
     throw new OAuthError(
       'configuration_error',
       `Insecure discovery issuer: "${issuer}". The document fetched from it decides this ` +
@@ -327,6 +565,11 @@ function assertSecureDiscoveryResponse(
  * the discovery document supplies them. They are re-declared rather than
  * intersected with `Partial<Pick<…>>`, which would not work — a required
  * property intersected with an optional one stays required.
+ *
+ * Anything you pass explicitly wins over the document, endpoints included —
+ * that is how you pin your way around a value you do not want to take on
+ * trust — and is left unvalidated, being your own config rather than a remote
+ * party's.
  */
 export async function providerFromDiscovery(
   issuer: string,
@@ -356,8 +599,8 @@ export async function providerFromDiscovery(
   }
 
   const document = (await response.json()) as DiscoveryDocument
-  const authorizationUrl = input.authorizationUrl ?? document.authorization_endpoint
-  const tokenUrl = input.tokenUrl ?? document.token_endpoint
+  let authorizationUrl = input.authorizationUrl ?? document.authorization_endpoint
+  let tokenUrl = input.tokenUrl ?? document.token_endpoint
 
   if (!authorizationUrl || !tokenUrl) {
     throw new OAuthError(
@@ -369,38 +612,47 @@ export async function providerFromDiscovery(
   // Guarded on `input.*` being absent rather than on the resolved value: an
   // explicitly passed `authorizationUrl`/`tokenUrl` is the integrator's own
   // config and is left alone, exactly as `defineProvider` would leave it. Only
-  // the branch where the `??` fell through to the document is validated.
+  // the branch where the `??` fell through to the document is validated — and,
+  // for the same reason, only that branch is replaced with its parsed form.
+  // Normalising a value the integrator typed would be rewriting their config
+  // behind their back; the document's value was never theirs to begin with.
   //
   // `== null` rather than `=== undefined`, to match what `??` above actually
   // does. A JS caller — or a JSON config file with an unset optional key —
   // yields `null`, which falls through to the document just as `undefined`
   // does. Testing only for `undefined` would let that document value through
   // unchecked, which is the whole case this guard exists for.
+  //
+  // The checked value is assigned back over the resolved one, so the descriptor
+  // carries the string that was actually validated rather than the one the
+  // document happened to spell it with. An endpoint the integrator passed
+  // explicitly is neither checked nor normalised: it is their own config, and
+  // rewriting it under them is not a surprise `defineProvider` springs either.
   if (input.authorizationUrl == null) {
-    assertSecureDiscoveredEndpoint('authorization_endpoint', authorizationUrl, url)
+    authorizationUrl = normalizeDiscoveredEndpoint('authorization_endpoint', authorizationUrl, url, issuer)
   }
 
   if (input.tokenUrl == null) {
-    assertSecureDiscoveredEndpoint('token_endpoint', tokenUrl, url)
+    tokenUrl = normalizeDiscoveredEndpoint('token_endpoint', tokenUrl, url, issuer)
   }
 
-  // The document's device endpoint always wins over `input.deviceAuthorizationUrl`
-  // below, so it is always document-sourced when present.
-  if (document.device_authorization_endpoint) {
-    assertSecureDiscoveredEndpoint(
-      'device_authorization_endpoint',
-      document.device_authorization_endpoint,
-      url,
-    )
-  }
+  // Same rule as the two above: what the caller passed wins, so only a value
+  // taken from the document is checked.
+  const deviceAuthorizationUrl =
+    input.deviceAuthorizationUrl == null && document.device_authorization_endpoint
+    ? normalizeDiscoveredEndpoint(
+        'device_authorization_endpoint',
+        document.device_authorization_endpoint,
+        url,
+        issuer,
+      )
+    : undefined
 
   return defineProvider({
     ...input,
     authorizationUrl,
     tokenUrl,
-    scopes: input.scopes ?? document.scopes_supported ?? ['openid'],
-    ...(document.device_authorization_endpoint
-      ? { deviceAuthorizationUrl: document.device_authorization_endpoint }
-      : {}),
+    scopes: input.scopes ?? readDiscoveredScopes(document.scopes_supported) ?? ['openid'],
+    ...(deviceAuthorizationUrl ? { deviceAuthorizationUrl } : {}),
   })
 }

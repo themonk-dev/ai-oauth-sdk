@@ -46,6 +46,15 @@ const tokens = await client.login({
 `present()` and awaits it in `wait()`. Cancelling the sheet rejects with an `aborted` error rather
 than hanging.
 
+<Callout type="warn" title="On Android the auth session is a deep link">
+  Android has no native auth session, so `expo-web-browser` opens a Custom Tab and resolves from the
+  first deep link that starts with your redirect URI. Any app or web page can fire one. The receiver
+  matches the result to its attempt by `state` and refuses anything else as `state_mismatch`.
+
+  It cannot rescue that sign-in, because nothing is listening for the real redirect any more, so call
+  `login()` again. iOS and web use the native session and are unaffected.
+</Callout>
+
 ## Bare React Native
 
 ```ts

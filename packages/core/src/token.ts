@@ -1,6 +1,6 @@
 import { OAuthError } from './errors.js'
 import { encodeQuery } from './query.js'
-import { fetchWithSignal } from './http.js'
+import { postWithoutRedirects } from './http.js'
 import { safeSnippet } from './redact.js'
 import type { FetchLike, ProviderConfig, TokenSet } from './types.js'
 
@@ -10,7 +10,8 @@ export const DEFAULT_EXPIRY_SKEW_MS = 60_000
 interface TokenEndpointResponse {
   access_token?: string
   refresh_token?: string
-  expires_in?: number
+  /** Spec says a number; some providers send the digits as a JSON string. */
+  expires_in?: number | string
   token_type?: string
   scope?: string
   id_token?: string
@@ -74,6 +75,11 @@ function encodeBody(params: Record<string, string>, style: 'form' | 'json'): {
  *
  * A provider's `parseTokenResponse` runs before the error check, because one
  * with a non-standard success shape may also report errors differently.
+ *
+ * This is the request that carries `code_verifier`, `refresh_token` and
+ * `client_secret`, so it goes through {@link postWithoutRedirects} rather than
+ * plain `fetch`: a 307 from the token endpoint would otherwise replay all three
+ * at whatever host it names.
  */
 async function postToTokenEndpoint(
   provider: ProviderConfig,
@@ -83,7 +89,7 @@ async function postToTokenEndpoint(
 ): Promise<TokenEndpointResponse> {
   const { body, contentType } = encodeBody(params, provider.tokenRequest.style)
 
-  const response = await fetchWithSignal(
+  const response = await postWithoutRedirects(
     fetchImpl,
     provider.tokenUrl,
     {
@@ -97,6 +103,10 @@ async function postToTokenEndpoint(
     },
     signal,
     'Token request was aborted.',
+    {
+      code: 'token_request_failed',
+      describe: `Token request for "${provider.id}" to ${provider.tokenUrl}`,
+    },
   )
 
   const text = await response.text()
@@ -134,6 +144,83 @@ async function postToTokenEndpoint(
 }
 
 /**
+ * Reads a field the token endpoint is meant to send as a string.
+ *
+ * {@link TokenEndpointResponse} describes what RFC 6749 §5.1 asks for, not what
+ * arrives. The body is `JSON.parse` output from someone else's server, so every
+ * one of these slots can hold a number, an object or a `null` and the
+ * declared type notices none of it. `access_token` has always been checked;
+ * the rest were taken on trust and flowed into the stored credential, out
+ * through `JSON.stringify` into the credential file, and back again.
+ *
+ * What that costs is downstream, in code that is entitled to assume a string:
+ * a `token_type` of `{}` reaches `createAuthenticatedFetch` and becomes the
+ * literal `[object Object]` in the `Authorization` header, and a non-string
+ * `id_token` reaches `decodeJwtPayload`, whose `token.split('.')` sits above
+ * its own `try` and throws a bare `TypeError` out of `exchangeCode` rather
+ * than an {@link OAuthError}.
+ *
+ * The device flow has always read its response this way — see
+ * `receivers/device.ts` — so this is the existing rule applied to the redirect
+ * path, not a new one. Empty strings go out with the non-strings: each of
+ * these fields is either a usable value or absent, and `''` is neither.
+ */
+function readString(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined
+}
+
+/**
+ * The `Authorization` scheme to pair the access token with.
+ *
+ * `token_type` is the one field here that is interpolated straight into a
+ * header, so it has to be usable as an RFC 9110 §11.1 scheme — a bare token,
+ * no spaces and no control characters. Anything else is not a scheme the
+ * request could carry: `Headers.set` rejects a value containing CR or LF
+ * outright, which surfaces as a `TypeError` thrown from inside `fetch` on the
+ * first API call, a long way from the response that caused it.
+ *
+ * So an unusable value falls back to the default rather than throwing. The
+ * request would fail either way, and failing it here would turn a cosmetic
+ * provider quirk into a login that cannot complete — while `Bearer` is both
+ * what RFC 6749 §7.1 names as the default and what every provider this library
+ * ships actually issues. The surrounding whitespace is trimmed rather than
+ * rejected, since `"Bearer "` plainly means `Bearer`.
+ */
+function readTokenType(value: unknown): string {
+  const candidate = readString(value)?.trim()
+
+  return candidate && /^[!#$%&'*+.^_`|~\w-]+$/.test(candidate) ? candidate : 'Bearer'
+}
+
+/**
+ * The lifetime in seconds, or undefined when the response does not state one.
+ *
+ * RFC 6749 §5.1 says `expires_in` is a number, and a well-known
+ * non-conformance is to send the digits as a JSON string instead. Rejecting
+ * `"3600"` costs more than accepting it: with no `expiresAt`, {@link isExpired}
+ * answers false forever, so the credential is never renewed ahead of its real
+ * expiry. Anything that is not a finite, non-negative number after coercion —
+ * `null`, `"soon"`, `-1`, `Infinity` — states nothing usable and is dropped.
+ *
+ * The type is checked *before* the coercion because `Number` is far looser than
+ * this reads: `[]`, `false`, `"  "` and `"\n"` all become `0`, which is not
+ * "no lifetime" but "already expired" — `expiresAt` lands on `Date.now()` and
+ * every `getAccessToken()` then burns a refresh. `true` would become one
+ * second. A value that states nothing must leave `expiresAt` unset; only a
+ * number, or a string with something in it, gets as far as `Number`. A real
+ * `0` still means zero.
+ */
+export function readExpiresIn(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) {
+    return undefined
+  }
+
+  const seconds = Number(value)
+
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
+}
+
+/**
  * Shapes a token endpoint response into a {@link TokenSet}.
  *
  * `previous` carries a renewal's omissions forward. Providers commonly leave
@@ -154,17 +241,24 @@ function toTokenSet(
     )
   }
 
+  /* Validated before it is chosen between, the way `access_token` is checked
+     above. Testing the whole `??` expression meant a non-string was kept, and
+     — because `'' ?? x` is `''` — a gateway that always emits the field sent
+     `"refresh_token": ""` on a renewal and took the stored token down with it,
+     leaving `refresh_failed` on the next call for a session that was still
+     perfectly renewable. */
+  const refreshToken = readString(raw.refresh_token) ?? previous?.refreshToken
+  const scope = readString(raw.scope)
+  const idToken = readString(raw.id_token)
+  const expiresIn = readExpiresIn(raw.expires_in)
+
   const tokens: TokenSet = {
     accessToken,
-    ...(raw.refresh_token ?? previous?.refreshToken
-      ? { refreshToken: raw.refresh_token ?? previous?.refreshToken }
-      : {}),
-    ...(typeof raw.expires_in === 'number'
-      ? { expiresAt: Date.now() + raw.expires_in * 1000 }
-      : {}),
-    tokenType: raw.token_type ?? 'Bearer',
-    ...(raw.scope ? { scope: raw.scope } : {}),
-    ...(raw.id_token ? { idToken: raw.id_token } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(expiresIn === undefined ? {} : { expiresAt: Date.now() + expiresIn * 1000 }),
+    tokenType: readTokenType(raw.token_type),
+    ...(scope ? { scope } : {}),
+    ...(idToken ? { idToken } : {}),
     provider: provider.id,
     raw: raw as Record<string, unknown>,
   }
