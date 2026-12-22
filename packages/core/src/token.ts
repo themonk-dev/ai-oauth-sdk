@@ -180,6 +180,10 @@ function toTokenSet(
     merged.email = previous.email
   }
 
+  if (!merged.clientId && previous?.clientId) {
+    merged.clientId = previous.clientId
+  }
+
   return merged
 }
 
@@ -269,7 +273,7 @@ export async function refreshTokens(input: RefreshTokensInput): Promise<TokenSet
     params['client_secret'] = provider.clientSecret
   }
 
-  if (tokens.scope) {
+  if (tokens.scope && provider.tokenRequest.includeScopeOnRefresh !== false) {
     params['scope'] = tokens.scope
   }
 

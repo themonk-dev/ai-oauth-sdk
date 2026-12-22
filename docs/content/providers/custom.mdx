@@ -110,7 +110,7 @@ Three more hooks, for APIs that want something beyond a bearer. All optional, al
 ```ts
 defineProvider({
   // ...
-  apiQuery: () => ({ client_version: '0.142.5' }),
+  apiQuery: () => ({ client_version: '0.179.0' }),
   transformRequestBody: (url, body) => ({ ...body, store: false }),
   async exchangeCredential(tokens, { fetch }) {
     const session = await mintSessionToken(tokens, fetch)
@@ -175,6 +175,10 @@ enterprise accounts. So neither is knowable from the descriptor.
 | `transformRequestBody` | `(url, body, tokens) => object` | Rewrites a JSON request body before it is sent. |
 | `exchangeCredential` | `(tokens, context) => Promise<ResolvedCredential>` | Trades the stored token for the one the API takes. |
 | `echoesState` | `boolean` | Whether state comes back on the callback. Defaults to `true`. |
+| `registration` | `ClientRegistrationSpec` | For a provider that issues each app a client id during sign-in. |
+| `useNonce` | `boolean` | Sends an OpenID Connect nonce. Defaults to `false`. |
+| `verifyTokens` | `(tokens, context) => void` | Checks a new sign-in before it is stored. Throw to reject it. |
+| `access` | `ProviderAccess` | Where the provider stands on third-party use. |
 | `experimental` | `boolean` | Marks a descriptor whose constants are unofficial. |
 | `note` | `string` | Free-form note surfaced in errors. |
 

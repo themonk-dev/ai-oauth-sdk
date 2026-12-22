@@ -13,11 +13,11 @@ The Vercel AI SDK, the OpenAI SDK and the Claude SDK all accept one.
 
 ```ts
 import { createOpenAI } from '@ai-sdk/openai'
-import { generateText } from 'ai'
-import { createAuthenticatedFetch, ProviderId } from '@ai-oauth-sdk/core'
+import { streamText } from 'ai'
+import { createAuthenticatedFetch, fetchChatgptModels, ProviderId } from '@ai-oauth-sdk/core'
 import { createNodeAuthClient } from '@ai-oauth-sdk/node'
 
-const client = createNodeAuthClient({ provider: ProviderId.OpenAI, clientId })
+const client = createNodeAuthClient({ provider: ProviderId.ChatGPT, appName: 'My Assistant' })
 
 const openai = createOpenAI({
   apiKey: 'unused', // the SDK insists on one; our fetch replaces it
@@ -25,12 +25,13 @@ const openai = createOpenAI({
   fetch: createAuthenticatedFetch(client),
 })
 
-const { text } = await generateText({ model: openai.responses('gpt-5.5'), prompt: 'hi' })
+const [model] = await fetchChatgptModels(client)
+const text = await streamText({ model: openai.responses(model.id), prompt: 'hi' }).text
 ```
 
-`openai.responses`, not `openai.chat`: OpenAI's OAuth surface serves `/responses` and nothing
-else. Call `fetchCodexModels(client)` for the slugs the signed-in account can actually use rather
-than hardcoding one.
+`openai.responses`, not `openai.chat`: a ChatGPT sign-in serves `/responses` and nothing else.
+`streamText`, not `generateText`: it always answers with a stream. The older `openai` provider works
+the same way with `fetchCodexModels(client)` for the models.
 
 ## Why not just pass the token
 

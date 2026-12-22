@@ -13,22 +13,22 @@ npm i @ai-oauth-sdk/core
 ```
 
 ```ts
-import { createAuthClient, publicClientIds } from '@ai-oauth-sdk/core'
+import { createAuthClient } from '@ai-oauth-sdk/core'
 
 const client = createAuthClient({
-  provider: 'openai',
-  clientId: publicClientIds.openai,
-  redirectUri: 'http://localhost:1455/auth/callback',
+  provider: 'chatgpt',
+  appName: 'My Assistant',
+  redirectUri: 'http://127.0.0.1:1455/auth/callback',
 })
 
 const { url, state } = await client.createAuthorization()
 // Send the user to `url`. When the callback lands:
-const tokens = await client.completeAuthorization({ code, state })
+const tokens = await client.completeAuthorization({ callbackUrl })
 ```
 
 ## What's in here
 
-**Providers.** Descriptors for `openai`, `claude`, `gemini`, `xai`,
+**Providers.** Descriptors for `chatgpt`, `openai`, `claude`, `gemini`, `xai`,
 `github-copilot`, `openrouter` and `qwen`, plus the `azureAi({ tenant })`
 factory, and `defineProvider()` / `providerFromDiscovery()` for your own.
 

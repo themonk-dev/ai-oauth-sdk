@@ -39,6 +39,12 @@ export interface TokenSet {
   accountId?: string
   /** Account email, when the provider returns or encodes one. */
   email?: string
+  /**
+   * The client id these tokens were issued to, when the provider issued one
+   * during sign-in (see {@link ClientRegistrationSpec}). Refresh and revocation
+   * have to name it, so it travels with the tokens.
+   */
+  clientId?: string
   /** The provider this token belongs to. */
   provider: string
   /**
@@ -118,6 +124,58 @@ export interface TokenRequestSpec {
    * cannot be on by default.
    */
   includeState?: boolean
+  /**
+   * Send the granted `scope` on a refresh. Default true. RFC 6749 makes it
+   * optional there, so turn it off for a provider whose documented refresh
+   * request does not carry it.
+   */
+  includeScopeOnRefresh?: boolean
+}
+
+/**
+ * A provider that issues each app its own client id during the first sign-in.
+ *
+ * The first authorization goes out under a shared placeholder id and names the
+ * app and the installation. The callback then carries a `client_id` of its own,
+ * and that one is what the code exchange, every refresh and every later sign-in
+ * must use. `AuthClient` stores it beside the tokens, and keeps it after a
+ * logout so the next sign-in is recognised as the same app.
+ */
+export interface ClientRegistrationSpec {
+  /** The shared id the first sign-in is made with. Never used at the token endpoint. */
+  placeholderClientId: string
+  /** Query parameter carrying the app's name. Sent on the first sign-in only. */
+  appNameParam: string
+  /** Query parameter carrying a stable id for this installation. */
+  hostIdParam: string
+}
+
+/** Input to {@link ProviderConfig.verifyTokens}. */
+export interface VerifyTokensContext {
+  clientId: string
+  nonce?: string
+  fetch: FetchLike
+  signal?: AbortSignal
+}
+
+/**
+ * How a provider stands on apps using a subscription sign-in.
+ *
+ * - `official`: the provider documents this route for third-party apps.
+ * - `unofficial`: it works, but no published policy covers an app like yours.
+ * - `restricted`: the provider's own terms limit or forbid it.
+ * - `discontinued`: the provider switched it off.
+ */
+export type ProviderAccessStatus = 'official' | 'unofficial' | 'restricted' | 'discontinued'
+
+export interface ProviderAccess {
+  status: ProviderAccessStatus
+  /** One or two sentences a UI can show next to the sign-in button. */
+  note: string
+  /** The provider's own page, where there is one. */
+  source?: string
+  /** ISO date the source was last read. Terms move, so treat this as a snapshot. */
+  checkedAt: string
 }
 
 export interface DeviceCodeResponse {
@@ -175,6 +233,8 @@ export interface CallbackParseResult {
   state?: string
   error?: string
   errorDescription?: string
+  /** A client id the provider issued on this callback. See {@link ClientRegistrationSpec}. */
+  clientId?: string
 }
 
 export interface ProviderConfig {
@@ -317,6 +377,20 @@ export interface ProviderConfig {
     tokens: TokenSet,
     context: { fetch: FetchLike; signal?: AbortSignal },
   ) => Promise<ResolvedCredential>
+  /** Set when the provider issues each app a client id during sign-in. */
+  registration?: ClientRegistrationSpec
+  /**
+   * Send an OpenID Connect `nonce` and hand it to {@link verifyTokens}. Default
+   * false, because most of these providers never return it.
+   */
+  useNonce?: boolean
+  /**
+   * Checks a fresh sign-in before its tokens are stored. Throw to reject it.
+   * Runs after the code exchange only, not on a refresh.
+   */
+  verifyTokens?: (tokens: TokenSet, context: VerifyTokensContext) => void | Promise<void>
+  /** Where the provider stands on third-party use of this sign-in. */
+  access?: ProviderAccess
   /** Marks providers whose constants are not officially published. */
   experimental?: boolean
   /** Free-form note surfaced in errors and docs. */
@@ -369,6 +443,10 @@ export interface PendingAuthorization {
   provider: string
   redirectUri: string
   codeVerifier?: string
+  /** OpenID Connect nonce sent with this attempt, for providers that use one. */
+  nonce?: string
+  /** Client id this attempt was started with, when the provider issues them. */
+  clientId?: string
   createdAt: number
   expiresAt: number
   /** Caller-supplied data, returned untouched when the flow completes. */
@@ -386,6 +464,8 @@ export interface ReceiverContext {
 export interface CallbackResult {
   code: string
   state?: string
+  /** A client id the provider issued on this callback. See {@link ClientRegistrationSpec}. */
+  clientId?: string
 }
 
 /**

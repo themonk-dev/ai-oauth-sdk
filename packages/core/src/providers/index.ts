@@ -1,6 +1,7 @@
 import { OAuthError } from '../errors.js'
 import type { FetchLike, ProviderConfig, ProviderInput } from '../types.js'
 import { defineProvider } from './define.js'
+import { chatgpt } from './chatgpt.js'
 import { claude } from './claude.js'
 import { githubCopilot } from './github-copilot.js'
 import { gemini } from './gemini.js'
@@ -10,7 +11,7 @@ import { qwen } from './qwen.js'
 import { xai } from './xai.js'
 
 export { defineProvider, parseStandardCallback, readCallback } from './define.js'
-export { claude, gemini, githubCopilot, openai, openrouter, qwen, xai }
+export { chatgpt, claude, gemini, githubCopilot, openai, openrouter, qwen, xai }
 export { copilotClientHeaders, exchangeForCopilotToken } from './github-copilot.js'
 export type { CopilotApiToken } from './github-copilot.js'
 export {
@@ -23,6 +24,8 @@ export {
   normalizeCodexResponsesBody,
 } from './openai.js'
 export type { CodexAuthJson } from './openai.js'
+export { fetchChatgptModels, normalizeChatgptResponsesBody } from './chatgpt.js'
+export type { ChatgptModel } from './chatgpt.js'
 export { azureAi } from './azure-ai.js'
 export { publicClientIds, publicClientSecrets } from './public-client-ids.js'
 export type { PublicClientIdProvider } from './public-client-ids.js'
@@ -30,6 +33,7 @@ export type { AzureAiProviderOptions } from './azure-ai.js'
 
 /** Built-in descriptors, keyed by id. */
 export const providers = {
+  chatgpt,
   openai,
   claude,
   gemini,
@@ -57,6 +61,7 @@ export type BuiltInProviderId = keyof typeof providers
  * tenant-scoped, so you build the descriptor with `azureAi({ tenant })`.
  */
 export const ProviderId = {
+  ChatGPT: 'chatgpt',
   OpenAI: 'openai',
   Claude: 'claude',
   Gemini: 'gemini',

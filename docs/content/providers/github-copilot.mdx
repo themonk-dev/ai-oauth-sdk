@@ -50,9 +50,10 @@ import { createAuthenticatedFetch } from '@ai-oauth-sdk/core'
 const api = createAuthenticatedFetch(client)
 
 // Exchanged token, correct host, editor headers, all of it.
+const { data } = await api('/models').then((response) => response.json())
 const response = await api('/chat/completions', {
   method: 'POST',
-  body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
+  body: JSON.stringify({ model: data[0].id, messages: [{ role: 'user', content: 'hi' }] }),
 })
 ```
 
@@ -61,7 +62,7 @@ rather than refreshing the GitHub token, since the short-lived token is the part
 
 <Callout type="warn" title="Name your editor">
   Copilot refuses a request that does not say which editor it came from, so the descriptor sends
-  `Copilot-Integration-Id` and `Editor-Version` with the values an editor client uses. Pass
+  `Copilot-Integration-Id`, `Editor-Version` and `Editor-Plugin-Version` with the values an editor client uses. Pass
   `headers: { 'Editor-Version': 'my-cli/1.0' }` to `createAuthenticatedFetch` to identify as
   yourself instead.
 </Callout>
@@ -90,6 +91,12 @@ copilot.raw // endpoints and feature flags GitHub returns alongside
 Fetch that per session rather than storing it. The durable credential is the GitHub token in your
 `TokenSet`. A 25 to 30 minute session token is short enough that any long-running process will
 cross it, so do not capture it in a closure.
+
+## The route GitHub documents
+
+This descriptor presents your app as the VS Code extension. For an app you ship, GitHub documents the
+[Copilot SDK](https://github.com/github/copilot-sdk/blob/main/docs/auth/authenticate.md), which takes
+a `gho_` or `ghu_` token from an OAuth app of your own and bills the user's Copilot plan.
 
 ## Two client ids exist
 

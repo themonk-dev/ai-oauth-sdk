@@ -1,6 +1,6 @@
 ---
 title: Overview
-description: A provider is a descriptor rather than a code path. Here is what the eight built-ins support, the rule about client ids, and how to override any of it.
+description: A provider is a descriptor rather than a code path. Here is what the nine built-ins support, the rule about client ids, and how to override any of it.
 icon: RiDashboardLine
 ---
 
@@ -12,7 +12,7 @@ in the flow code.
 
 ## You name the client id
 
-No built-in provider ships with one. You pass it at initialization, the way you pass a strategy to
+`chatgpt` is issued one during sign-in and `openrouter` has none. For every other provider you pass it at initialization, the way you pass a strategy to
 Passport.
 
 ```ts
@@ -35,17 +35,42 @@ are missing.
 
 | Provider | Flow | Client id | Status |
 | --- | --- | --- | --- |
+| [`chatgpt`](/docs/providers/chatgpt) | loopback any port | issued on first sign-in | stable |
 | [`openai`](/docs/providers/openai) | loopback `:1455`, device | `publicClientIds.openai` | stable |
 | [`claude`](/docs/providers/claude) | loopback any port, hosted paste | `publicClientIds.claude` | stable |
 | [`gemini`](/docs/providers/gemini) | loopback any port | id and secret | stable |
 | [`github-copilot`](/docs/providers/github-copilot) | device only | `publicClientIds['github-copilot']` | stable |
 | [`openrouter`](/docs/providers/openrouter) | loopback any port | none, identified by callback URL | stable |
 | [`xai`](/docs/providers/xai) | loopback `:56121`, device | `publicClientIds.xai` | experimental |
-| [`qwen`](/docs/providers/qwen) | device only | `publicClientIds.qwen` | experimental |
+| [`qwen`](/docs/providers/qwen) | device only | `publicClientIds.qwen` | discontinued |
 | [`azure-ai`](/docs/providers/azure-ai) | loopback any port | yours | stable |
 
 `azure-ai` is a factory rather than a constant, exported as `azureAi()`, because its endpoints are
 tenant-scoped and every Azure app registration is its own client.
+
+## What each provider allows
+
+Getting a token and being allowed to use it are different things. Every descriptor carries where its
+provider stands, so an app can show it beside the sign-in button:
+
+```ts
+import { providers } from '@ai-oauth-sdk/core'
+
+providers.claude.access // { status: 'restricted', note, source, checkedAt }
+```
+
+| Provider | Status | Where it stands on 22 December 2026 |
+| --- | --- | --- |
+| `chatgpt` | official | [Documented](https://developers.openai.com/siwc/quickstart) for open-source tools. Commercial apps need OpenAI's approval. |
+| `openrouter` | official | Documented for any app. Spends OpenRouter credits, not a plan. |
+| `openai` | unofficial | Presents your app as Codex. OpenAI points third-party apps to `chatgpt`. |
+| `xai` | unofficial | xAI [supports it in OpenCode](https://x.ai/news/grok-opencode). No published terms for other apps. |
+| `github-copilot` | unofficial | Presents your app as VS Code. GitHub documents the [Copilot SDK](https://github.com/github/copilot-sdk/blob/main/docs/auth/authenticate.md) for third-party apps. |
+| `claude` | restricted | Anthropic [does not permit](https://code.claude.com/docs/en/legal-and-compliance) third-party apps to offer Claude sign-in or send requests on a Free, Pro, Max or Ultra plan. |
+| `gemini` | restricted | Works only with a Gemini Code Assist Standard or Enterprise licence [since 18 June 2026](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/). |
+| `qwen` | discontinued | Alibaba ended it on 15 April 2026. |
+
+`azure-ai` has no entry because it uses your own app registration.
 
 Raw credential values are on the [credentials](/docs/resources/credentials) page.
 
@@ -71,6 +96,7 @@ id to name.
 
 | Provider | PKCE | Device flow | Revocation | Userinfo | Echoes `state` |
 | --- | --- | --- | --- | --- | --- |
+| `chatgpt` | yes | no | yes | yes | yes |
 | `openai` | yes | yes, not RFC 8628 | no | yes | yes |
 | `claude` | yes | no | no | no | yes |
 | `gemini` | yes | no | yes | yes | yes |

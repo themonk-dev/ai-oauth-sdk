@@ -45,6 +45,12 @@ export interface AuthClientOptions {
   expirySkewMs?: number
   /** Extra authorize-URL params for every flow from this client. */
   extraAuthParams?: Record<string, string>
+  /**
+   * Your app's name, shown on the consent screen by a provider that registers
+   * each app during sign-in (`chatgpt`). Keep it the same across installs.
+   * Defaults to `ai-oauth-sdk`. Other providers ignore it.
+   */
+  appName?: string
 }
 
 export interface CreateAuthorizationOptions {
@@ -53,6 +59,14 @@ export interface CreateAuthorizationOptions {
   extraParams?: Record<string, string>
   /** Round-tripped untouched; read it back off the completed flow. */
   metadata?: Record<string, unknown>
+  /**
+   * Ask for a fresh client id instead of reusing the one from the last sign-in.
+   *
+   * Only for providers that issue ids (`chatgpt`), where an issued id accepts
+   * the account it was created with and no other. Set it to switch this client
+   * to a different account. To hold two accounts at once, use `accountKey`.
+   */
+  newRegistration?: boolean
 }
 
 export interface CreatedAuthorization {
@@ -69,6 +83,8 @@ export interface CompleteAuthorizationInput {
   state?: string
   /** Full redirect URL (or pasted `code#state`) instead of `code`/`state`. */
   callbackUrl?: string
+  /** The `client_id` the callback carried, for providers that issue one. */
+  clientId?: string
   signal?: AbortSignal
 }
 
@@ -79,6 +95,8 @@ export interface LoginOptions {
   scopes?: string[]
   extraParams?: Record<string, string>
   metadata?: Record<string, unknown>
+  /** See {@link CreateAuthorizationOptions.newRegistration}. */
+  newRegistration?: boolean
   /** Opens the authorization URL; receivers usually supply their own. */
   openUrl?: (url: string) => void | Promise<void>
 }
@@ -91,6 +109,19 @@ export interface DeviceLoginOptions {
 }
 
 const TOKENS_PREFIX = 'tokens:'
+const REGISTRATION_PREFIX = 'registration:'
+const HOST_ID_KEY = 'host-id'
+const DEFAULT_APP_NAME = 'ai-oauth-sdk'
+
+/** A random UUID as a URN, from whatever secure source the adapter has. */
+function createHostId(crypto: CryptoAdapter): string {
+  const bytes = crypto.randomBytes(16)
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+
+  return `urn:uuid:${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
 
 /**
  * The orchestrator.
@@ -114,6 +145,7 @@ export class AuthClient {
   readonly #redirectUri: string | undefined
   readonly #scopes: string[] | undefined
   readonly #extraAuthParams: Record<string, string> | undefined
+  readonly #appName: string
 
   /** Guarantees concurrent callers share one refresh instead of racing. */
   #refreshInFlight: Promise<TokenSet> | undefined
@@ -161,6 +193,7 @@ export class AuthClient {
     this.#redirectUri = options.redirectUri
     this.#scopes = options.scopes
     this.#extraAuthParams = options.extraAuthParams
+    this.#appName = options.appName ?? DEFAULT_APP_NAME
     this.#registry = new AuthorizationRegistry({
       storage: this.#storage,
       ...(options.stateTtlMs !== undefined ? { ttlMs: options.stateTtlMs } : {}),
@@ -193,25 +226,113 @@ export class AuthClient {
       ? await createPkce(this.#crypto, this.provider.pkceMethod)
       : undefined
 
+    const nonce = this.provider.useNonce ? createRandomString(this.#crypto) : undefined
+    const registered =
+      this.provider.registration && !options.newRegistration
+        ? await this.#readRegistration()
+        : undefined
+
     await this.#registry.create({
       state,
       provider: this.provider.id,
       redirectUri,
       ...(pkce ? { codeVerifier: pkce.verifier } : {}),
+      ...(nonce ? { nonce } : {}),
+      ...(registered ? { clientId: registered } : {}),
       ...(options.metadata ? { metadata: options.metadata } : {}),
     })
 
     const url = buildAuthorizationUrl({
       provider: this.provider,
-      clientId: this.#clientId,
+      clientId: registered ?? this.provider.registration?.placeholderClientId ?? this.#clientId,
       redirectUri,
       state,
       ...(pkce ? { codeChallenge: pkce.challenge, codeChallengeMethod: pkce.method } : {}),
       ...(options.scopes ?? this.#scopes ? { scopes: options.scopes ?? this.#scopes } : {}),
-      extraParams: { ...this.#extraAuthParams, ...options.extraParams },
+      extraParams: {
+        ...(nonce ? { nonce } : {}),
+        ...(await this.#registrationParams(registered)),
+        ...this.#extraAuthParams,
+        ...options.extraParams,
+      },
     })
 
     return { url, state, redirectUri, ...(pkce ? { codeVerifier: pkce.verifier } : {}) }
+  }
+
+  get #registrationKey(): string {
+    return `${REGISTRATION_PREFIX}${this.provider.id}${this.#accountKey ? `:${this.#accountKey}` : ''}`
+  }
+
+  /** The client id an earlier sign-in was issued, if there was one. */
+  async #readRegistration(): Promise<string | undefined> {
+    return (await this.#storage.get(this.#registrationKey)) ?? undefined
+  }
+
+  /**
+   * What a registering provider needs on the authorization URL. The app names
+   * itself on the first sign-in only; the installation id goes on every one, and
+   * is shared by every account in this storage because it identifies the machine.
+   */
+  async #registrationParams(registered: string | undefined): Promise<Record<string, string>> {
+    const { registration } = this.provider
+
+    if (!registration) {
+      return {}
+    }
+
+    let hostId = await this.#storage.get(HOST_ID_KEY)
+
+    if (!hostId) {
+      hostId = createHostId(this.#crypto)
+      await this.#storage.set(HOST_ID_KEY, hostId)
+    }
+
+    return {
+      [registration.hostIdParam]: hostId,
+      ...(registered ? {} : { [registration.appNameParam]: this.#appName }),
+    }
+  }
+
+  /**
+   * The client id to exchange a code under.
+   *
+   * An ordinary provider ignores whatever the callback carried. A registering
+   * one has to supply an id on the first sign-in, and may repeat it on later
+   * ones, but a *different* id there means the code belongs to some other
+   * registration, so it is refused rather than exchanged.
+   */
+  #clientIdForExchange(pending: PendingAuthorization, issued: string | undefined): string {
+    if (!this.provider.registration) {
+      return this.#clientId
+    }
+
+    if (pending.clientId && issued && issued !== pending.clientId) {
+      throw new OAuthError(
+        'state_mismatch',
+        `"${this.provider.id}" answered with a different client id than this sign-in started with. ` +
+          'Pass `newRegistration: true` to connect a different account.',
+        { state: pending.state },
+      )
+    }
+
+    const clientId = pending.clientId ?? issued
+
+    if (!clientId) {
+      throw new OAuthError(
+        'invalid_token_response',
+        `"${this.provider.id}" did not return a client id on the callback, so the sign-in is ` +
+          'incomplete. When pasting, paste the whole redirect URL and not only the code.',
+        { state: pending.state },
+      )
+    }
+
+    return clientId
+  }
+
+  /** The id refresh and revocation have to name for these tokens. */
+  #clientIdForTokens(tokens: TokenSet): string {
+    return (this.provider.registration && tokens.clientId) || this.#clientId
   }
 
   /**
@@ -239,6 +360,7 @@ export class AuthClient {
    */
   async completeAuthorization(input: CompleteAuthorizationInput): Promise<TokenSet> {
     let { code, state } = input
+    let issuedClientId = input.clientId
 
     if (input.callbackUrl) {
       const parse = this.provider.parseCallback ?? parseStandardCallback
@@ -264,6 +386,7 @@ export class AuthClient {
 
       code = parsed.code ?? code
       state = parsed.state ?? state
+      issuedClientId = parsed.clientId ?? issuedClientId
     }
 
     if (!code) {
@@ -321,9 +444,10 @@ export class AuthClient {
         )
       }
 
-      const tokens = await exchangeCode({
+      const clientId = this.#clientIdForExchange(pending, issuedClientId)
+      const exchanged = await exchangeCode({
         provider: this.provider,
-        clientId: this.#clientId,
+        clientId,
         code,
         redirectUri: pending.redirectUri,
         ...(pending.codeVerifier ? { codeVerifier: pending.codeVerifier } : {}),
@@ -331,7 +455,20 @@ export class AuthClient {
         fetchImpl: this.#fetch,
         ...(input.signal ? { signal: input.signal } : {}),
       })
+      const tokens = this.provider.registration ? { ...exchanged, clientId } : exchanged
+
+      await this.provider.verifyTokens?.(tokens, {
+        clientId,
+        ...(pending.nonce ? { nonce: pending.nonce } : {}),
+        fetch: this.#fetch,
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
       await this.setTokens(tokens)
+
+      if (this.provider.registration) {
+        await this.#storage.set(this.#registrationKey, clientId)
+      }
+
       this.#registry.resolve(state, tokens)
 
       return tokens
@@ -390,6 +527,7 @@ export class AuthClient {
         ...(options.scopes ? { scopes: options.scopes } : {}),
         ...(options.extraParams ? { extraParams: options.extraParams } : {}),
         ...(options.metadata ? { metadata: options.metadata } : {}),
+        ...(options.newRegistration ? { newRegistration: true } : {}),
       })
 
       await started.present(authorization.url)
@@ -425,6 +563,7 @@ export class AuthClient {
       return await this.completeAuthorization({
         code: callback.code,
         state: authorization.state,
+        ...(callback.clientId ? { clientId: callback.clientId } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       })
     } finally {
@@ -662,7 +801,7 @@ export class AuthClient {
 
       const refreshed = await refreshTokens({
         provider: this.provider,
-        clientId: this.#clientId,
+        clientId: this.#clientIdForTokens(tokens),
         tokens,
         fetchImpl: this.#fetch,
         ...(options.signal ? { signal: options.signal } : {}),
@@ -716,7 +855,7 @@ export class AuthClient {
 
     await revokeToken({
       provider: this.provider,
-      clientId: this.#clientId,
+      clientId: this.#clientIdForTokens(tokens),
       tokens,
       ...(options.tokenType ? { tokenType: options.tokenType } : {}),
       fetchImpl: this.#fetch,

@@ -1,10 +1,11 @@
 {
   "title": "Providers",
-  "description": "The eight built-ins, and how to describe your own",
+  "description": "The nine built-ins, and how to describe your own",
   "icon": "RiKey2Line",
   "defaultOpen": true,
   "pages": [
     "index",
+    "chatgpt",
     "openai",
     "claude",
     "gemini",

@@ -1,13 +1,12 @@
 ---
 title: Qwen
-description: Device flow only, as used by qwen-code. The free tier was discontinued in April 2026.
+description: Discontinued by Alibaba on 15 April 2026. Kept so existing imports compile.
 icon: RiQwenAiFill
 ---
 
-<Callout type="warn" title="Experimental, and the free tier is gone">
-  Alibaba discontinued the free Qwen OAuth tier in April 2026. Existing credentials keep working,
-  but new sign-ups may be refused. That surfaces as a `device_flow_failed` error rather than
-  anything this library can fix.
+<Callout type="warn" title="Discontinued">
+  Alibaba switched this sign-in off on 15 April 2026, and qwen-code now sends users to an API key or
+  the Qwen Coding Plan. The descriptor stays so existing imports keep compiling. Do not build on it.
 </Callout>
 
 ```ts
@@ -55,6 +54,5 @@ const qwen = new OpenAI({
 
 ## If the login fails
 
-A refused sign-up looks the same as any other unapproved device grant: the poll runs until the code
-expires and then raises `device_flow_failed`. Check whether the account has an active Qwen
-subscription before assuming the flow is broken.
+That is the expected result now. Use a Model Studio API key, or a provider that offers Qwen models
+such as [OpenRouter](/docs/providers/openrouter).

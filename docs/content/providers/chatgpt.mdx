@@ -1,0 +1,125 @@
+---
+title: ChatGPT
+description: OpenAI's own Sign in with ChatGPT for open-source tools. Your app signs in under its own name and spends the user's plan.
+icon: RiOpenaiFill
+---
+
+```ts
+import { createNodeAuthClient, defaultReceiver, ProviderId } from '@ai-oauth-sdk/node'
+
+const client = createNodeAuthClient({ provider: ProviderId.ChatGPT, appName: 'My Assistant' })
+
+await client.login({ receiver: defaultReceiver(client.provider) })
+```
+
+There is no client id to pass. OpenAI issues one for your app during the first sign-in, and the SDK
+keeps it.
+
+| Setting | Value |
+| --- | --- |
+| Authorization | `https://auth.openai.com/api/accounts/authorize` |
+| Token | `https://auth.openai.com/api/accounts/oauth/token` |
+| Revocation | `https://auth.openai.com/api/accounts/oauth/revoke` |
+| Redirect | loopback, any port, host `127.0.0.1`, path `/auth/callback` |
+| Scopes | `openid`, `profile`, `email`, `offline_access`, `resource.invoke`, `chatgpt.tokens.use.direct` |
+| API base | `https://api.openai.com/v1` |
+| Device flow | no |
+
+## Who may use it
+
+OpenAI opened this on 29 September 2026. Its [quickstart](https://developers.openai.com/siwc/quickstart)
+makes it available to open-source tools, and keeps commercial apps to partners it has approved. If
+you sell your app, ask OpenAI before you ship it. Terms last read on 22 December 2026.
+
+The user approves plan use on the consent screen. Under **ChatGPT > Settings** they can later cap
+what your app spends in a week, or remove it.
+
+## `chatgpt` or `openai`
+
+Both spend a ChatGPT plan. Start with this one.
+
+| | `chatgpt` | [`openai`](/docs/providers/openai) |
+| --- | --- | --- |
+| Signs in as | your app | the Codex CLI |
+| Talks to | `api.openai.com/v1`, documented | `chatgpt.com/backend-api/codex`, private |
+| Client id | issued on first sign-in | `publicClientIds.openai` |
+| Machine with no local browser | paste the redirect URL | device code |
+| Image generation, driving the Codex CLI | no | yes |
+
+A token from one does not work with the other, so the two are stored separately.
+
+## How the issued id works
+
+The first sign-in goes out under a shared id, with your `appName` and a random id for this
+installation. The callback carries the id OpenAI issued, and the code exchange, every refresh and
+every later sign-in use that one. It is on `tokens.clientId`.
+
+`logout()` clears the tokens and keeps the id, so signing in again does not register a second app.
+
+An issued id accepts only the account it was created with. To switch accounts, ask for a new one:
+
+```ts
+await client.login({ receiver, newRegistration: true })
+```
+
+```bash
+ai-oauth-sdk login chatgpt --new-registration
+```
+
+To keep two accounts at once, give each its own `accountKey`.
+
+When a user pastes the result, they have to paste the **whole redirect URL**. The issued id is in it,
+and a bare code cannot be exchanged without that id.
+
+## What is checked before anything is stored
+
+The `id_token` signature against OpenAI's published keys, its issuer, audience, expiry and nonce, and
+that the user granted plan use. A sign-in that fails any of these stores nothing. On a runtime with no
+`crypto.subtle` the signature check is skipped and the rest still runs.
+
+## Models
+
+```ts
+import { fetchChatgptModels } from '@ai-oauth-sdk/core'
+
+const models = await fetchChatgptModels(client) // [{ id, label }], in OpenAI's order
+```
+
+The list depends on the user's plan, so read it instead of hardcoding a model.
+
+## Requests
+
+`createAuthenticatedFetch` rewrites a `/responses` body to what this route accepts. It sets
+`store: false` and `stream: true`, turns `system` messages into `developer` ones, drops references to
+stored responses, and removes the fields OpenAI lists as unsupported, `temperature` and
+`max_output_tokens` among them.
+
+<Callout type="warn" title="The answer is always a stream">
+  A client that asks for one JSON body still gets an event stream. With the AI SDK, use `streamText`
+  and await its `text`, not `generateText`.
+</Callout>
+
+```ts
+import { createOpenAI } from '@ai-sdk/openai'
+import { streamText } from 'ai'
+
+const openai = createOpenAI({
+  apiKey: 'unused',
+  baseURL: client.provider.apiBaseUrl,
+  fetch: createAuthenticatedFetch(client),
+})
+
+const result = streamText({ model: openai.responses(models[0].id), prompt: 'hi' })
+console.log(await result.text)
+```
+
+Function tools work. Image generation, file search, code interpreter and hosted MCP do not.
+
+## When the plan runs out
+
+The request starts normally and then fails inside the stream, as a `response.failed` event with the
+code `subscription_sharing_usage_limit_exceeded` or `subscription_sharing_usage_unavailable`. Do not
+retry either. Only `response.completed` means the answer is whole.
+
+OpenAI publishes no endpoint for how much is left. Send the user to
+[chatgpt.com/settings/usage](https://chatgpt.com/settings/usage).

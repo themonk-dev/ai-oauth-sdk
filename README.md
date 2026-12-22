@@ -35,24 +35,24 @@ npm i ai-oauth-sdk
 ```
 
 ```ts
-import { login, publicClientIds } from 'ai-oauth-sdk/node'
+import { login } from 'ai-oauth-sdk/node'
 
-// You name the client id, the way Passport does. Nothing presents as a
-// vendor's CLI by accident.
-const { accessToken } = await login('openai', { clientId: publicClientIds.openai })
+// OpenAI's own Sign in with ChatGPT, under your app's name. Other providers
+// need a client id, and you always name it yourself.
+const { accessToken } = await login('chatgpt', { appName: 'My Assistant' })
 ```
 
 Or from a terminal, with nothing installed:
 
 ```bash
-npx @ai-oauth-sdk/cli login openai
+npx @ai-oauth-sdk/cli login chatgpt
 ```
 
 > [!WARNING]
-> **Built for fun and for learning.** This is an independent, unofficial project, and none of
-> these providers supports third-party OAuth clients. Several of them also restrict what you
-> may do with a credential issued to their own CLI, so getting a token is not the same as
-> being allowed to use it. Read their terms, read the
+> **Built for fun and for learning.** This is an independent, unofficial project. ChatGPT and
+> OpenRouter document sign-in for apps like yours. The other subscription providers do not, and
+> Anthropic and Google restrict it, so getting a token is not the same as being allowed to use
+> it. `provider.access` says where each one stands. Read their terms, read the
 > [disclaimer](https://ai-oauth.themonk.dev/docs/resources/disclaimer), and use it at your own
 > discretion.
 
@@ -67,7 +67,7 @@ Everything is at **[ai-oauth.themonk.dev](https://ai-oauth.themonk.dev/docs)**.
 | [Runtimes](https://ai-oauth.themonk.dev/docs/runtimes) | CLI, Node, browser, React Native, script tag |
 | [Frameworks](https://ai-oauth.themonk.dev/docs/frameworks) | React, Vue, Svelte, Solid |
 | [Flows](https://ai-oauth.themonk.dev/docs/flows) | Loopback, popup, redirect, device code, paste |
-| [Providers](https://ai-oauth.themonk.dev/docs/providers) | The eight built-ins, and how to describe your own |
+| [Providers](https://ai-oauth.themonk.dev/docs/providers) | The nine built-ins, and how to describe your own |
 | [Recipes](https://ai-oauth.themonk.dev/docs/recipes) | Server callbacks, multi-user, storage, using the token |
 | [Reference](https://ai-oauth.themonk.dev/docs/reference/auth-client) | Every method, option and error code |
 | [Credentials](https://ai-oauth.themonk.dev/docs/resources/credentials) | The published client ids, and registering your own |

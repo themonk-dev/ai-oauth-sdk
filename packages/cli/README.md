@@ -6,15 +6,10 @@ anything.
 **[Documentation](https://ai-oauth.themonk.dev/docs/runtimes/cli)**
 
 ```bash
-npx @ai-oauth-sdk/cli login openai
+npx @ai-oauth-sdk/cli login chatgpt
 
-curl -H "Authorization: Bearer $(npx @ai-oauth-sdk/cli token openai)" \
-     -H "OpenAI-Beta: responses=experimental" \
-     "https://chatgpt.com/backend-api/codex/models?client_version=0.142.5"
+curl -H "Authorization: Bearer $(npx @ai-oauth-sdk/cli token chatgpt)" https://api.openai.com/v1/models
 ```
-
-Not `api.openai.com`: a ChatGPT sign-in grants the subscription surface, not the
-REST API. `createAuthenticatedFetch` sends the right host and headers for you.
 
 Install it properly to drop the `npx`:
 

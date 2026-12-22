@@ -258,6 +258,10 @@ export async function login({ args, json }: CommandContext): Promise<void> {
     warn(`${provider.label} support is experimental — endpoints may change.`)
   }
 
+  if (provider.access && provider.access.status !== 'official') {
+    warn(provider.access.note)
+  }
+
   if (!(providerId in providers)) {
     await rememberProvider(provider, args)
   }
@@ -282,6 +286,7 @@ export async function login({ args, json }: CommandContext): Promise<void> {
     tokens = await client.login({
       receiver: pickReceiver(provider, args),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(flagBoolean(args.flags, 'new-registration') ? { newRegistration: true } : {}),
     })
   }
 
@@ -602,6 +607,7 @@ export async function listProviders({ json }: CommandContext): Promise<void> {
       flow: describeFlow(provider),
       credentials: describeCredentials(id, provider),
       experimental: Boolean(provider.experimental),
+      access: provider.access?.status,
     }
   })
 
@@ -612,12 +618,13 @@ export async function listProviders({ json }: CommandContext): Promise<void> {
   }
 
   table(
-    ['ID', 'PROVIDER', 'FLOW', 'CREDENTIALS'],
+    ['ID', 'PROVIDER', 'FLOW', 'CREDENTIALS', 'ACCESS'],
     entries.map((entry) => [
       entry.id,
       entry.label + (entry.experimental ? dim(' (experimental)') : ''),
       entry.flow,
       entry.credentials,
+      entry.access ?? '',
     ]),
   )
 }

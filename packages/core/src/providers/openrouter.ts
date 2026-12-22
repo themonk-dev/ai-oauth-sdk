@@ -38,6 +38,12 @@ export const openrouter = defineProvider({
     acceptsHttpsRedirect: true,
   },
   echoesState: false,
+  access: {
+    status: 'official',
+    note: 'OpenRouter documents this flow for any app. It spends OpenRouter credits, not a plan.',
+    source: 'https://openrouter.ai/docs/guides/overview/auth/oauth',
+    checkedAt: '2026-12-22',
+  },
   /**
    * The key endpoint wants the PKCE *method* echoed back on the exchange, not
    * just the verifier — omit it and it answers `400 Invalid code_challenge_method`.

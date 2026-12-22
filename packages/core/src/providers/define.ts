@@ -36,6 +36,7 @@ export function parseStandardCallback(input: string): CallbackParseResult {
   const state = params['state']
   const error = params['error']
   const errorDescription = params['error_description']
+  const clientId = params['client_id']
 
   if (code) {
     result.code = code
@@ -51,6 +52,10 @@ export function parseStandardCallback(input: string): CallbackParseResult {
 
   if (errorDescription) {
     result.errorDescription = errorDescription
+  }
+
+  if (clientId) {
+    result.clientId = clientId
   }
 
   return result
@@ -80,7 +85,11 @@ export function readCallback(provider: ProviderConfig, input: string): CallbackR
     )
   }
 
-  return { code: parsed.code, ...(parsed.state ? { state: parsed.state } : {}) }
+  return {
+    code: parsed.code,
+    ...(parsed.state ? { state: parsed.state } : {}),
+    ...(parsed.clientId ? { clientId: parsed.clientId } : {}),
+  }
 }
 
 /**

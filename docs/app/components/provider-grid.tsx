@@ -3,8 +3,8 @@ import { Link } from 'react-router'
 import {
   AzureAiLogo,
   GitHubCopilotLogo,
+  OpenAiLogo,
   OpenRouterLogo,
-  QwenLogo,
   type ProviderLogoProps,
 } from './provider-logos'
 import {
@@ -44,6 +44,7 @@ function markAndName(
 }
 
 const brands: Brand[] = [
+  { id: 'chatgpt', name: 'ChatGPT', mark: markAndName(OpenAiLogo, 'h-[21px]', 'ChatGPT') },
   { id: 'openai', name: 'OpenAI', mark: wordmark(OpenAiWordmark, 'h-[18px]') },
   { id: 'claude', name: 'Claude', mark: wordmark(ClaudeWordmark, 'h-[17px]') },
   { id: 'gemini', name: 'Gemini', mark: wordmark(GeminiWordmark, 'h-[20px]') },
@@ -58,7 +59,6 @@ const brands: Brand[] = [
     mark: markAndName(OpenRouterLogo, 'h-[20px]', 'OpenRouter'),
   },
   { id: 'xai', name: 'Grok', mark: wordmark(XaiWordmark, 'h-[26px]') },
-  { id: 'qwen', name: 'Qwen', mark: markAndName(QwenLogo, 'h-[21px]', 'Qwen') },
   { id: 'azure-ai', name: 'Azure AI', mark: markAndName(AzureAiLogo, 'h-[21px]', 'Azure AI') },
 ]
 

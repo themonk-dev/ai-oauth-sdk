@@ -27,7 +27,8 @@ import { OAuthError } from '../errors.js'
  */
 export const copilotClientHeaders: Record<string, string> = {
   'Copilot-Integration-Id': 'vscode-chat',
-  'Editor-Version': 'vscode/1.95.0',
+  'Editor-Version': 'vscode/1.107.0',
+  'Editor-Plugin-Version': 'copilot-chat/0.35.0',
 }
 
 export const githubCopilot = defineProvider({
@@ -47,6 +48,14 @@ export const githubCopilot = defineProvider({
   usePkce: false,
   redirect: { mode: 'custom' },
   tokenRequest: { style: 'form', includeClientIdInBody: true },
+  access: {
+    status: 'unofficial',
+    note:
+      'Presents your app as the VS Code extension. GitHub documents the Copilot SDK for ' +
+      'third-party apps, which takes a token from your own OAuth app.',
+    source: 'https://github.com/github/copilot-sdk/blob/main/docs/auth/authenticate.md',
+    checkedAt: '2026-12-22',
+  },
   note:
     'Supply a clientId — publicClientIds["github-copilot"] is the one VS Code ' +
     'and the Copilot CLI use. GitHub Copilot supports the device flow only, so ' +

@@ -5,6 +5,11 @@ import { defineProvider } from './define.js'
 /**
  * Gemini, using the flow the Gemini CLI uses.
  *
+ * Since 18 June 2026 this works only for an organization with a Gemini Code
+ * Assist Standard or Enterprise licence. Google stopped serving free accounts
+ * and Google AI Pro and Ultra through it, and the failure is a late one: the
+ * sign-in still completes, and the first Code Assist call is refused.
+ *
  * Gemini's "installed application" clients need both a `clientId` and a
  * `clientSecret`. That secret is not confidential in the usual sense, since the
  * published docs say installed-app secrets cannot be treated as such, but the
@@ -12,9 +17,9 @@ import { defineProvider } from './define.js'
  *
  * ```ts
  * createAuthClient({
- *   provider: 'google',
- *   clientId: publicClientIds.google,
- *   clientSecret: publicClientSecrets.google,
+ *   provider: 'gemini',
+ *   clientId: publicClientIds.gemini,
+ *   clientSecret: publicClientSecrets.gemini,
  * })
  * ```
  *
@@ -65,9 +70,18 @@ export const gemini = defineProvider({
     prompt: 'consent',
   },
   tokenRequest: { style: 'form', includeClientIdInBody: true },
+  access: {
+    status: 'restricted',
+    note:
+      'Works only with a Gemini Code Assist Standard or Enterprise licence. Google ended it for ' +
+      'free, Google AI Pro and Google AI Ultra accounts on 18 June 2026. Use a Gemini API key.',
+    source:
+      'https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/',
+    checkedAt: '2026-12-22',
+  },
   note:
-    'Gemini needs a clientId *and* a clientSecret. publicClientIds.google and ' +
-    'publicClientSecrets.google are the pair gemini-cli ships; installed-app ' +
+    'Gemini needs a clientId *and* a clientSecret. publicClientIds.gemini and ' +
+    'publicClientSecrets.gemini are the pair gemini-cli ships; installed-app ' +
     'secrets are non-confidential by design. Register your own "Desktop app" ' +
     'client in the Google Cloud console to present as yourself instead.',
   enrichTokens(raw, tokens: TokenSet) {

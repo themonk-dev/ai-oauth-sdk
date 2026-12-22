@@ -13,6 +13,14 @@ const client = createNodeAuthClient({
 })
 ```
 
+<Callout type="warn" title="Anthropic does not allow this for third-party apps">
+  Anthropic's [terms for Claude Code](https://code.claude.com/docs/en/legal-and-compliance) say
+  third-party developers may not offer Claude sign-in in their own apps, or send requests on a user's
+  Free, Pro, Max or Ultra plan, and that it may enforce this without notice. An app that needs Claude
+  should use an API key, or run the unmodified Claude Code that the user installed and signed in to
+  themselves, for example through the Claude Agent SDK. Last read on 22 December 2026.
+</Callout>
+
 | Setting | Value |
 | --- | --- |
 | Authorization | `https://claude.ai/oauth/authorize` |
@@ -79,11 +87,13 @@ emits both through `apiHeaders`, so `createAuthenticatedFetch` attaches them:
 
 ```ts
 const api = createAuthenticatedFetch(client)
+const { data } = await api('/models').then((response) => response.json())
+
 const response = await api('/messages', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    model: 'claude-opus-4-5',
+    model: data[0].id,
     max_tokens: 256,
     messages: [{ role: 'user', content: 'hi' }],
   }),

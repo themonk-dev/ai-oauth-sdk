@@ -10,6 +10,7 @@ export type {
 
 export {
   azureAi,
+  chatgpt,
   chatgptPlanType,
   codexAuthJson,
   codexBaseUrl,
@@ -18,11 +19,13 @@ export {
   defineProvider,
   exchangeForCopilotToken,
   extractCodexModelSlugs,
+  fetchChatgptModels,
   fetchCodexModels,
   claude,
   gemini,
   githubCopilot,
   isProviderConfig,
+  normalizeChatgptResponsesBody,
   normalizeCodexResponsesBody,
   openai,
   openrouter,
@@ -40,6 +43,7 @@ export {
 export type {
   AzureAiProviderOptions,
   BuiltInProviderId,
+  ChatgptModel,
   CopilotApiToken,
   ProviderLike,
   PublicClientIdProvider,
@@ -102,8 +106,11 @@ export type {
   CallbackParseResult,
   CallbackReceiver,
   CallbackResult,
+  ClientRegistrationSpec,
   FetchLike,
   PendingAuthorization,
+  ProviderAccess,
+  ProviderAccessStatus,
   ProviderConfig,
   ProviderInput,
   RedirectMode,
@@ -113,4 +120,5 @@ export type {
   StartedReceiver,
   TokenRequestSpec,
   TokenSet,
+  VerifyTokensContext,
 } from './types.js'

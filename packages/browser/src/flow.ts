@@ -66,6 +66,15 @@ function originRoot(origin: BrowserOrigin): string {
   return `${origin.protocol}//${origin.hostname}${origin.port ? `:${origin.port}` : ''}/`
 }
 
+/**
+ * A provider that names `127.0.0.1` means the literal, not `localhost`: OpenAI's
+ * `chatgpt` sign-in matches the host exactly. One left at the `localhost`
+ * default takes any loopback spelling.
+ */
+function servesLoopbackHost(provider: ProviderConfig, origin: BrowserOrigin): boolean {
+  return provider.redirect.loopbackHost !== '127.0.0.1' || origin.hostname === '127.0.0.1'
+}
+
 function numericPort(origin: BrowserOrigin): number {
   if (origin.port !== '') {
     return Number(origin.port)
@@ -105,7 +114,7 @@ function matchesFixedLoopback(provider: ProviderConfig, origin: BrowserOrigin): 
  *    declares `false` here, since its authorize endpoint renders consent for
  *    an HTTPS redirect but the grant then fails on the redirect URI; see
  *    `providers/claude.ts`); the origin is loopback and the provider
- *    accepts any port (`loopbackPort: 0`, RFC 8252); or the origin is loopback
+ *    accepts any port (`loopbackPort: 0`, RFC 8252), on a host it accepts; or the origin is loopback
  *    on exactly the host and port a *fixed* loopback redirect names.
  * 2. The provider supports a device flow (`deviceAuthorizationUrl` or the
  *    `deviceFlow` override — OpenAI's device flow is not RFC 8628, so it only
@@ -124,7 +133,7 @@ export function resolveBrowserFlow(
     return { flow: 'popup', redirectUri: originRoot(origin) }
   }
 
-  if (loopback && provider.redirect.loopbackPort === 0) {
+  if (loopback && provider.redirect.loopbackPort === 0 && servesLoopbackHost(provider, origin)) {
     return { flow: 'popup', redirectUri: originRoot(origin) }
   }
 

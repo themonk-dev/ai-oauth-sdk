@@ -38,6 +38,27 @@ describe('built-in provider descriptors', () => {
     expect(resolveProvider(ProviderId.Grok).id).toBe('xai')
   })
 
+  it('says where every provider stands on third-party use', () => {
+    const status = Object.fromEntries(
+      Object.entries(providers).map(([id, provider]) => [id, provider.access?.status]),
+    )
+
+    expect(status).toEqual({
+      chatgpt: 'official',
+      openai: 'unofficial',
+      claude: 'restricted',
+      gemini: 'restricted',
+      xai: 'unofficial',
+      'github-copilot': 'unofficial',
+      openrouter: 'official',
+      qwen: 'discontinued',
+    })
+  })
+
+  it('asks xAI for the scope its plan-backed clients use', () => {
+    expect(xai.scopes).toContain('grok-cli:access')
+  })
+
   it('uses S256 wherever PKCE applies', () => {
     for (const provider of Object.values(providers)) {
       // GitHub's device grant legitimately has no PKCE; everything that does
@@ -306,7 +327,7 @@ describe('resolveProvider', () => {
 
   it('throws a helpful error for an unknown id', () => {
     expect(() => resolveProvider('nope')).toThrowError(OAuthError)
-    expect(() => resolveProvider('nope')).toThrowError(/Built-ins: openai, claude, gemini, xai/)
+    expect(() => resolveProvider('nope')).toThrowError(/Built-ins: chatgpt, openai, claude, gemini, xai/)
   })
 
   it('accepts an inline descriptor', () => {
