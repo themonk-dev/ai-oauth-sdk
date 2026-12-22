@@ -5,7 +5,7 @@ import { isOAuthError, OAuthError } from '../src/errors.js'
 import { defineProvider } from '../src/providers/define.js'
 import { providers, publicClientIds } from '../src/providers/index.js'
 import { memoryStorage } from '../src/storage.js'
-import type { CallbackReceiver, ProviderConfig } from '../src/types.js'
+import type { AuthStorage, CallbackReceiver, FetchLike, ProviderConfig } from '../src/types.js'
 import { startFakeAuthServer, type FakeAuthServer } from './helpers/fakeAuthServer.js'
 
 let server: FakeAuthServer
@@ -236,6 +236,141 @@ describe('pending authorizations are bound to their provider', () => {
     const tokens = await after.completeAuthorization({ code, state })
     expect(tokens.accessToken).toBe('access-1')
     expect(server.requests[0]?.['code_verifier']).toBe(authorization.codeVerifier)
+  })
+
+  /**
+   * The same shape as the rename above, and indistinguishable from it on the id
+   * alone: a shed name is a name anything can take, including a descriptor a
+   * user built themselves. What separates the two is where the flow is redeemed
+   * — here the `code` and `code_verifier` were minted by a different
+   * authorization server, and completing the flow would post them to this one,
+   * under this provider's client id.
+   */
+  it('refuses a flow started under a shed id at a different token endpoint', async () => {
+    const elsewhere = await startFakeAuthServer()
+
+    try {
+      const storage = memoryStorage()
+      const impostor = createAuthClient({
+        provider: testProvider(elsewhere.url, { id: 'legacy-test' }),
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      const client = createAuthClient({
+        provider: testProvider(server.url, { id: 'test', previousIds: ['legacy-test'] }),
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+
+      const authorization = await impostor.createAuthorization()
+      const { code, state } = await followAuthorization(authorization.url)
+
+      await expect(client.completeAuthorization({ code, state })).rejects.toMatchObject({
+        code: 'state_mismatch',
+      })
+      // The half that matters: neither endpoint saw the code or the verifier.
+      expect(server.requests).toHaveLength(0)
+      expect(elsewhere.requests).toHaveLength(0)
+    } finally {
+      await elsewhere.close()
+    }
+  })
+})
+
+describe('a callback for no pending flow cannot evict buffered results', () => {
+  /* The buffer holding results for a `waitFor` that has not arrived yet is a
+     fixed-size FIFO over every state at once, so anything that writes to it
+     from an unauthenticated request is a way to push genuine logins out of it.
+     They then wait out their timeout having already succeeded. `maxSettled`
+     defaults to 1000 and the client does not expose it, so these drive the real
+     number. */
+  const junkCallbacks = 1000
+
+  it('ignores an error callback for a state it never issued', async () => {
+    const client = createAuthClient({
+      provider: testProvider(server.url),
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const authorization = await client.createAuthorization()
+    const { code, state } = await followAuthorization(authorization.url)
+
+    // Completed with nobody waiting yet: the tokens are in the buffer.
+    await client.completeAuthorization({ code, state })
+
+    for (let i = 0; i < junkCallbacks; i++) {
+      await expect(
+        client.completeAuthorization({
+          callbackUrl: `http://localhost:9999/callback?error=access_denied&state=drive-by-${i}`,
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' })
+    }
+
+    await expect(
+      client.waitForAuthorization(authorization.state, { timeoutMs: 100 }),
+    ).resolves.toMatchObject({ accessToken: 'access-1' })
+  })
+
+  it('ignores a code callback for a state it never issued', async () => {
+    // The same buffer, reached the other way: `consume()` throws `unknown_state`
+    // and the failure used to be buffered under the attacker's state.
+    const client = createAuthClient({
+      provider: testProvider(server.url),
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const authorization = await client.createAuthorization()
+    const { code, state } = await followAuthorization(authorization.url)
+    await client.completeAuthorization({ code, state })
+
+    for (let i = 0; i < junkCallbacks; i++) {
+      await expect(
+        client.completeAuthorization({ code: 'INJECTED', state: `drive-by-${i}` }),
+      ).rejects.toMatchObject({ code: 'unknown_state' })
+    }
+
+    await expect(
+      client.waitForAuthorization(authorization.state, { timeoutMs: 100 }),
+    ).resolves.toMatchObject({ accessToken: 'access-1' })
+  })
+
+  it('still reports a denial to a waiter on the flow it belongs to', async () => {
+    // The guard must not cost a genuine denial its report.
+    const client = createAuthClient({
+      provider: testProvider(server.url),
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const authorization = await client.createAuthorization()
+    const waiting = client.waitForAuthorization(authorization.state)
+
+    await expect(
+      client.completeAuthorization({
+        callbackUrl: `http://localhost:9999/callback?error=access_denied&state=${authorization.state}`,
+      }),
+    ).rejects.toMatchObject({ code: 'authorization_denied' })
+    await expect(waiting).rejects.toMatchObject({ code: 'authorization_denied' })
+  })
+
+  it('still reports an expiry to a waiter, which consumes no record', async () => {
+    /* `state_expired` is thrown after the record has been deleted, so the
+       ownership flag the guard reads never flips. A waiter given no timeout
+       has no timer of its own, so failing to report here hangs it forever. */
+    const client = createAuthClient({
+      provider: testProvider(server.url),
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+      stateTtlMs: 50,
+    })
+    const authorization = await client.createAuthorization()
+    const { code, state } = await followAuthorization(authorization.url)
+    const waiting = client.waitForAuthorization(state)
+
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    await expect(client.completeAuthorization({ code, state })).rejects.toMatchObject({
+      code: 'state_expired',
+    })
+    await expect(waiting).rejects.toMatchObject({ code: 'state_expired' })
   })
 })
 
@@ -472,6 +607,95 @@ describe('token refresh', () => {
     }
   })
 
+  it('refuses to refresh a credential another process signed out of', async () => {
+    const shortLived = await startFakeAuthServer({ expiresIn: 1 })
+
+    try {
+      // Two clients over one store, as two terminal windows would be.
+      const storage = memoryStorage()
+      const provider = testProvider(shortLived.url)
+      const mine = createAuthClient({ provider, redirectUri: 'http://localhost:9999/callback', storage })
+      const other = createAuthClient({ provider, redirectUri: 'http://localhost:9999/callback', storage })
+
+      const authorization = await mine.createAuthorization()
+      const { code, state } = await followAuthorization(authorization.url)
+      await mine.completeAuthorization({ code, state })
+
+      // The other window signs out, deleting the record. My client is still
+      // holding the token it cached before that happened.
+      await other.logout()
+
+      await expect(mine.refresh()).rejects.toMatchObject({
+        code: 'refresh_failed',
+        message: expect.stringMatching(/was removed/),
+      })
+      // Refreshing would have minted a new access *and* refresh token, and
+      // `setTokens()` would have written the credential straight back.
+      expect(shortLived.refreshCount).toBe(0)
+
+      const later = createAuthClient({ provider, redirectUri: 'http://localhost:9999/callback', storage })
+      expect(await later.isAuthenticated()).toBe(false)
+      // And the client that tried has dropped the copy it was holding, rather
+      // than reporting a session no store agrees exists.
+      expect(await mine.isAuthenticated()).toBe(false)
+    } finally {
+      await shortLived.close()
+    }
+  })
+
+  it('still refreshes over a stored record it cannot parse', async () => {
+    const shortLived = await startFakeAuthServer({ expiresIn: 1 })
+
+    try {
+      const storage = memoryStorage()
+      const client = createAuthClient({
+        provider: testProvider(shortLived.url),
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      const authorization = await client.createAuthorization()
+      const { code, state } = await followAuthorization(authorization.url)
+      await client.completeAuthorization({ code, state })
+
+      // A truncated or otherwise damaged credential file. Unreadable is not a
+      // decision anyone took, so it must keep self-healing — treating it as a
+      // sign-out would turn a damaged file into a forced re-login.
+      await storage.set('tokens:test', '{"accessToken":"trunca')
+
+      const refreshed = await client.refresh()
+      expect(refreshed.accessToken).toBe('access-2')
+      expect(shortLived.refreshCount).toBe(1)
+      // The damage is repaired on the way past.
+      expect(JSON.parse((await storage.get('tokens:test'))!)).toMatchObject({
+        accessToken: 'access-2',
+      })
+    } finally {
+      await shortLived.close()
+    }
+  })
+
+  it('reports a plain "nothing stored" after this same client signed out', async () => {
+    const client = createAuthClient({
+      provider: testProvider(server.url),
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const authorization = await client.createAuthorization()
+    const { code, state } = await followAuthorization(authorization.url)
+    await client.completeAuthorization({ code, state })
+
+    await client.logout()
+
+    // `logout()` clears the cache as well as the record, so there is nothing in
+    // memory for the deletion branch to protect and the older, simpler message
+    // is still what a caller sees.
+    await expect(client.refresh()).rejects.toMatchObject({
+      code: 'refresh_failed',
+      message: expect.stringMatching(/No tokens stored/),
+    })
+    expect(server.refreshCount).toBe(0)
+  })
+
   it('still refreshes when the stored token is also expired', async () => {
     const shortLived = await startFakeAuthServer({ expiresIn: 1 })
 
@@ -489,6 +713,86 @@ describe('token refresh', () => {
       // refresh must go ahead.
       await client.getAccessToken()
       expect(shortLived.refreshCount).toBe(1)
+    } finally {
+      await shortLived.close()
+    }
+  })
+
+  /**
+   * The window is the round trip and nothing else: `logout()` clears the cache
+   * synchronously, so a refresh that has not yet read it fails on its own, and
+   * only a token POST already on the wire can still come back holding a
+   * session. A provider that rotates answers it with a new refresh token too,
+   * so what lands is a fully live credential for an account the user has signed
+   * out of.
+   */
+  it('does not resurrect the session when a refresh lands after logout', async () => {
+    const shortLived = await startFakeAuthServer({ expiresIn: 1 })
+
+    try {
+      let dispatched!: () => void
+      const onDispatch = new Promise<void>((resolve) => {
+        dispatched = resolve
+      })
+      let release!: () => void
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+
+      /* Holds the refresh POST open from the moment it is dispatched, so the
+         sign-out lands squarely inside the round trip. */
+      const gatedFetch: FetchLike = async (input, init) => {
+        if (String(init?.body).includes('grant_type=refresh_token')) {
+          dispatched()
+          await held
+        }
+
+        return fetch(input, init)
+      }
+
+      const storage = memoryStorage()
+      const provider = testProvider(shortLived.url)
+      const client = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+        fetch: gatedFetch,
+      })
+      const authorization = await client.createAuthorization()
+      const { code, state } = await followAuthorization(authorization.url)
+      await client.completeAuthorization({ code, state })
+
+      // A background call wakes inside the skew window and starts a refresh…
+      const background = client.getAccessToken()
+      await onDispatch
+
+      // …and the user signs out while it is in flight.
+      await client.logout()
+
+      /* A caller arriving after the sign-out must not join the doomed run and
+         inherit its result. Asserted on the spot, because a refresh that does
+         not join fails immediately — there is nothing left to refresh. */
+      const afterLogout = expect(client.refresh()).rejects.toMatchObject({
+        code: 'refresh_failed',
+      })
+
+      release()
+
+      await expect(background).rejects.toMatchObject({ code: 'aborted' })
+      await afterLogout
+
+      // The provider really did issue a token; it is simply not ours to keep.
+      expect(shortLived.refreshCount).toBe(1)
+      expect(await client.isAuthenticated()).toBe(false)
+      expect(await storage.get('tokens:test')).toBeNull()
+
+      // And a new process over the same store finds nothing to read back.
+      const next = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      expect(await next.isAuthenticated()).toBe(false)
     } finally {
       await shortLived.close()
     }
@@ -562,6 +866,132 @@ describe('token persistence', () => {
     await client.logout()
     expect(await client.isAuthenticated()).toBe(false)
     expect(await client.getTokens()).toBeUndefined()
+  })
+
+  /* Asserting logout through the client that performed it proves nothing: its
+     own cache answers, and storage is never consulted. Every test here re-reads
+     with a second client over the same store — the next CLI invocation. */
+  describe('logout clears the keys the read path reads', () => {
+    const legacyTokens = JSON.stringify({
+      accessToken: 'access-legacy',
+      refreshToken: 'refresh-legacy',
+      provider: 'legacy-test',
+      expiresAt: Date.now() + 3_600_000,
+    })
+
+    it('clears credentials stored under a previous provider id', async () => {
+      const storage = memoryStorage()
+      const provider = testProvider(server.url, { previousIds: ['legacy-test'] })
+
+      // Signed in before the rename, so the credential sits under the old key.
+      await storage.set('tokens:legacy-test', legacyTokens)
+
+      const client = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      await client.logout()
+
+      expect(await storage.get('tokens:legacy-test')).toBeNull()
+      expect(await storage.get('tokens:test')).toBeNull()
+
+      // The next process must not find a session to migrate back.
+      const next = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      expect(await next.getTokens()).toBeUndefined()
+      expect(await next.isAuthenticated()).toBe(false)
+    })
+
+    it('clears the previous id even when the provider has no revocationUrl', async () => {
+      /* Claude's shape: `{ revoke: true }` finds nothing to revoke, so it skips
+         the token read that would otherwise have migrated the old key away. */
+      const storage = memoryStorage()
+      const provider = testProvider(server.url, { previousIds: ['legacy-test'] })
+      expect(provider.revocationUrl).toBeUndefined()
+
+      await storage.set('tokens:legacy-test', legacyTokens)
+
+      const client = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      await client.logout({ revoke: true })
+
+      expect(await storage.get('tokens:legacy-test')).toBeNull()
+
+      const next = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      expect(await next.getTokens()).toBeUndefined()
+      expect(await next.isAuthenticated()).toBe(false)
+    })
+
+    it('honours accountKey when clearing a previous id', async () => {
+      const storage = memoryStorage()
+      const provider = testProvider(server.url, { previousIds: ['legacy-test'] })
+
+      await storage.set('tokens:legacy-test:work', legacyTokens)
+      await storage.set('tokens:legacy-test:personal', legacyTokens)
+
+      const work = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+        accountKey: 'work',
+      })
+      await work.logout()
+
+      expect(await storage.get('tokens:legacy-test:work')).toBeNull()
+      // Signing out of one account must not sign the other out.
+      expect(await storage.get('tokens:legacy-test:personal')).toBe(legacyTokens)
+
+      const nextWork = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+        accountKey: 'work',
+      })
+      expect(await nextWork.getTokens()).toBeUndefined()
+      expect(await nextWork.isAuthenticated()).toBe(false)
+    })
+
+    it('clears the old key even when deleting the current one throws', async () => {
+      /* A keychain-style backend that objects to a key it does not hold. For a
+         renamed provider the absent key is the *current* one, so clearing that
+         first would put the throw in front of the credential that exists. */
+      const map = new Map<string, string>()
+      const storage: AuthStorage = {
+        get: async (key) => map.get(key) ?? null,
+        set: async (key, value) => void map.set(key, value),
+        delete: async (key) => {
+          if (!map.has(key)) {
+            throw new Error(`no such key: ${key}`)
+          }
+
+          map.delete(key)
+        },
+      }
+      const provider = testProvider(server.url, { previousIds: ['legacy-test'] })
+
+      map.set('tokens:legacy-test', legacyTokens)
+
+      const client = createAuthClient({
+        provider,
+        redirectUri: 'http://localhost:9999/callback',
+        storage,
+      })
+      await expect(client.logout()).rejects.toThrow('no such key: tokens:test')
+
+      // The failure is reported, but the live credential is gone regardless.
+      expect(map.has('tokens:legacy-test')).toBe(false)
+    })
   })
 })
 

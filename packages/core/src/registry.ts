@@ -26,6 +26,52 @@ interface Waiter {
 }
 
 /**
+ * `consume` calls still running, by `state`, across every registry in the
+ * process. See {@link AuthorizationRegistry.consume}.
+ *
+ * Module-level rather than per-instance, because a registry instance is not the
+ * boundary the guarantee is stated at. `AuthClient` builds its own registry in
+ * its constructor, and the documented multi-user server recipe builds a client
+ * per request — each with a fresh `prefixedStorage` wrapper — so an
+ * instance-scoped map put every concurrent callback in its own gate and
+ * serialised nothing. Keying on the storage object does not help for the same
+ * reason: the wrapper is new every time even when the store behind it is one.
+ *
+ * `state` is the right key because it is what identifies an authorization
+ * attempt. It is 32 bytes of CSPRNG output and the library refuses to degrade
+ * that (see SECURITY.md), so two registries racing on one `state` are racing
+ * for one record whatever storage wrapper each is holding.
+ *
+ * Sharing the map across storages is safe as well as sufficient: a joining
+ * caller never receives the winner's record. It awaits, then re-reads *its own*
+ * storage, so the worst a collision could do is make one caller wait for an
+ * unrelated read to finish.
+ *
+ * Entries are removed in a `finally`, so a rejected or hung consume cannot
+ * accumulate.
+ */
+const consuming = new Map<string, Promise<PendingAuthorization>>()
+
+/**
+ * Whether a parsed record is usable as a {@link PendingAuthorization}.
+ *
+ * `JSON.parse` succeeding only says the text was JSON — `null`, `3`, `"s"` and
+ * `[]` all parse — and casting the result was enough to make `record.expiresAt`
+ * a property read on `null`, or an expiry comparison against `undefined` that
+ * is false for every clock. Nothing this SDK stores under a `pending:` key
+ * looks like that, so this is shape validation against a foreign writer or a
+ * hand-edited store rather than against our own writes; treating a malformed
+ * record as absent is the same answer the unparseable case already gets.
+ */
+function isPendingAuthorization(value: unknown): value is PendingAuthorization {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Number.isFinite((value as PendingAuthorization).expiresAt)
+  )
+}
+
+/**
  * Tracks in-flight authorizations by `state`.
  *
  * This is the piece that decouples "start a login" from "finish a login". The
@@ -43,8 +89,6 @@ export class AuthorizationRegistry {
   readonly #settled = new Map<string, { tokens?: TokenSet; error?: unknown; at: number }>()
   readonly #settledTtlMs: number
   readonly #maxSettled: number
-  /** `consume` calls still running, by state. See {@link consume}. */
-  readonly #consuming = new Map<string, Promise<PendingAuthorization>>()
 
   constructor(options: AuthorizationRegistryOptions) {
     this.#storage = options.storage
@@ -52,6 +96,17 @@ export class AuthorizationRegistry {
     this.#settledTtlMs = options.settledTtlMs ?? this.#ttlMs
     this.#maxSettled = options.maxSettled ?? 1000
     this.#now = options.now ?? (() => Date.now())
+  }
+
+  /**
+   * How long a pending record stays valid.
+   *
+   * Exposed because it is also the longest a login can usefully wait: past it
+   * the record the exchange needs is gone, so `AuthClient.login()` reads it to
+   * bound a flow that has no other way to end.
+   */
+  get ttlMs(): number {
+    return this.#ttlMs
   }
 
   /**
@@ -112,7 +167,8 @@ export class AuthorizationRegistry {
   }
 
   /**
-   * Deletes pending records that have passed their TTL.
+   * Deletes pending records that have passed their TTL, along with any that
+   * cannot be read back as one — unparseable, or parseable but the wrong shape.
    *
    * Runs automatically on `create`. A no-op for storage backends that cannot
    * enumerate keys (SecureStore), which is acceptable: those are per-app mobile
@@ -140,9 +196,14 @@ export class AuthorizationRegistry {
       let record: PendingAuthorization | undefined
 
       try {
-        record = JSON.parse(stored) as PendingAuthorization
+        const parsed: unknown = JSON.parse(stored)
+
+        if (isPendingAuthorization(parsed)) {
+          record = parsed
+        }
       } catch {
-        /* Unparseable records can never be used, so they are dropped below. */
+        /* Nothing to do: an unparseable record is dropped below, as a
+           malformed one is. Neither can ever be used. */
       }
 
       if (record === undefined || now > record.expiresAt) {
@@ -189,7 +250,9 @@ export class AuthorizationRegistry {
     }
 
     try {
-      return JSON.parse(stored) as PendingAuthorization
+      const parsed: unknown = JSON.parse(stored)
+
+      return isPendingAuthorization(parsed) ? parsed : undefined
     } catch {
       return undefined
     }
@@ -227,6 +290,12 @@ export class AuthorizationRegistry {
    * every token it already issued for a reused code, taking out the session the
    * first call had just established.
    *
+   * The serialisation spans the process, not this instance — see
+   * {@link consuming} for why that distinction is the whole point. Every
+   * registry in the process gates on one map, so a server that builds a client
+   * per request is covered, which is the shape the multi-user recipe documents
+   * and the one SECURITY.md's "per process" wording promises.
+   *
    * In-process only, and deliberately so. `AuthStorage` has no
    * compare-and-swap, so two CLI windows sharing one `auth.json` can still both
    * read the record before either deletes it. Closing that needs an atomic
@@ -234,23 +303,25 @@ export class AuthorizationRegistry {
    * defect justifies.
    */
   async consume(state: string): Promise<PendingAuthorization> {
-    const inFlight = this.#consuming.get(state)
+    const inFlight = consuming.get(state)
 
     if (inFlight) {
       // However the first call ends — consumed, expired, or thrown — the record
-      // is gone once it has, so reading again reports it as already used.
+      // is gone once it has, so reading again reports it as already used. The
+      // re-read goes through this registry's own storage, which is what keeps
+      // one shared map correct across registries that do not share a store.
       await inFlight.catch(() => {})
 
       return this.#consumeOnce(state)
     }
 
     const running = this.#consumeOnce(state)
-    this.#consuming.set(state, running)
+    consuming.set(state, running)
 
     try {
       return await running
     } finally {
-      this.#consuming.delete(state)
+      consuming.delete(state)
     }
   }
 
@@ -274,6 +345,26 @@ export class AuthorizationRegistry {
     }
 
     return pending
+  }
+
+  /**
+   * Drops a provider's "newest flow" pointer and the record it names.
+   *
+   * Sign-out hygiene. `delete` needs a `state` to work from, and the caller
+   * signing out does not necessarily have one — the flow it wants gone may
+   * have been started by a different process against the same storage. The
+   * pointer is the only handle onto it, so clearing the pointer without
+   * clearing the record it names would leave the verifier and redirect URI
+   * behind until the TTL expired them.
+   */
+  async deleteLatest(provider: string): Promise<void> {
+    const state = await this.#storage.get(LATEST_PREFIX + provider)
+
+    if (state) {
+      await this.#storage.delete(PENDING_PREFIX + state)
+    }
+
+    await this.#storage.delete(LATEST_PREFIX + provider)
   }
 
   async delete(state: string): Promise<void> {

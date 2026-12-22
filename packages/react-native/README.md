@@ -32,6 +32,11 @@ const tokens = await client.login({
 `authSessionReceiver` uses `SFAuthenticationSession` / Custom Tabs, so the user keeps
 their provider cookies and the OS closes the sheet on redirect.
 
+Android has no native auth session, so `expo-web-browser` opens a Custom Tab and resolves from the
+first deep link that starts with your redirect URI, which any app can fire. The receiver matches the
+result to its attempt by `state` and refuses anything else, and `login()` then has to be called
+again. iOS and web are unaffected.
+
 ## Bare React Native
 
 ```ts
