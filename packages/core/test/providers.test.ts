@@ -9,15 +9,18 @@ import {
   claude,
   defineProvider,
   gemini,
+  githubCopilot,
   openai,
   openrouter,
   parseStandardCallback,
   ProviderId,
   providers,
   readCallback,
+  reservedProviderIds,
   resolveProvider,
   xai,
 } from '../src/providers/index.js'
+import type { ProviderConfig } from '../src/types.js'
 
 describe('built-in provider descriptors', () => {
   it('exposes every built-in provider', () => {
@@ -228,6 +231,51 @@ describe('buildAuthorizationUrl', () => {
     expect(url.searchParams.get('codex_cli_simplified_flow')).toBe('false')
     expect(url.searchParams.get('prompt')).toBe('login')
   })
+
+  /*
+   * `extraParams` is for the things a provider takes beyond the protocol —
+   * `login_hint`, `prompt`, a vendor toggle. The parameters that bind the
+   * request to the flow we just started are not among them, and they used to
+   * be written before the spread, so a caller-supplied map replaced them.
+   *
+   * Defence in depth rather than a hole being closed: the flow already fails
+   * shut, because the pending record keeps the honest `state` and the exchange
+   * replays the honest `redirect_uri` whatever went out on the URL. This makes
+   * the guarantee structural instead of something reconstructed from checks
+   * three files away.
+   */
+  it('does not let extraParams override the protocol parameters', () => {
+    const url = new URL(
+      buildAuthorizationUrl({
+        provider: openai,
+        clientId: 'honest-client',
+        redirectUri: 'http://localhost:1455/auth/callback',
+        state: 'honest-state',
+        codeChallenge: 'honest-challenge',
+        scopes: ['openid'],
+        extraParams: {
+          response_type: 'token',
+          client_id: 'attacker-client',
+          redirect_uri: 'https://evil.example/steal',
+          state: 'attacker-state',
+          scope: 'attacker:scope',
+          code_challenge: 'attacker-challenge',
+          code_challenge_method: 'plain',
+          login_hint: 'user@example.com',
+        },
+      }),
+    )
+
+    expect(url.searchParams.get('response_type')).toBe('code')
+    expect(url.searchParams.get('client_id')).toBe('honest-client')
+    expect(url.searchParams.get('redirect_uri')).toBe('http://localhost:1455/auth/callback')
+    expect(url.searchParams.get('state')).toBe('honest-state')
+    expect(url.searchParams.get('scope')).toBe('openid')
+    expect(url.searchParams.get('code_challenge')).toBe('honest-challenge')
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256')
+    /* Everything else `extraParams` asked for still lands. */
+    expect(url.searchParams.get('login_hint')).toBe('user@example.com')
+  })
 })
 
 describe('readCallback — the shared receiver path', () => {
@@ -292,6 +340,60 @@ describe('callback parsing', () => {
     expect(parsed.code).toBeUndefined()
   })
 
+  /*
+   * The guard that chooses between the query and the fragment used to test the
+   * whole remainder — fragment included — for `code=`. Each of these was wrong
+   * in a different way because of it, and each failed closed: a state mismatch,
+   * a login that hangs, a code never found.
+   */
+  describe('a callback carrying both a query and a fragment', () => {
+    it('keeps the query and drops the fragment', () => {
+      // `state` used to come back as `B#frag`, which then failed the
+      // comparison against the state that was actually presented.
+      expect(parseStandardCallback('https://app.test/cb?code=A&state=B#frag')).toEqual({
+        code: 'A',
+        state: 'B',
+      })
+    })
+
+    it('surfaces a denial rather than swallowing it', () => {
+      // No `code=` anywhere, so the query was thrown away in favour of a
+      // fragment holding nothing and the whole parse came back `{}` — a login
+      // that hangs instead of reporting why it failed.
+      expect(parseStandardCallback('https://app.test/cb?error=access_denied&state=S#z')).toEqual({
+        error: 'access_denied',
+        state: 'S',
+      })
+    })
+
+    it('takes the fragment when the query is not the response', () => {
+      // `code=` matched in the *fragment* while the test was meant to be about
+      // the query, so the query won and the code was never found.
+      expect(parseStandardCallback('https://app.test/cb?state=S#code=A&state=B')).toEqual({
+        code: 'A',
+        state: 'B',
+      })
+    })
+
+    it('is not fooled by a parameter that merely ends in code or error', () => {
+      // The pattern anchors on `^` or `&`, so `error_description` and
+      // `authorization_code` cannot pass for the parameter itself.
+      expect(
+        parseStandardCallback('https://app.test/cb?error_description=x#code=A&state=B'),
+      ).toEqual({ code: 'A', state: 'B' })
+    })
+  })
+
+  it('still reads a provider that answers wholly in the fragment', () => {
+    // The case that already worked, via the `#`-prefixed branch, and the one
+    // this must not break.
+    expect(parseStandardCallback('#code=X&state=Y')).toEqual({ code: 'X', state: 'Y' })
+    expect(parseStandardCallback('https://app.test/cb#code=X&state=Y')).toEqual({
+      code: 'X',
+      state: 'Y',
+    })
+  })
+
   it("parses Anthropic's code#state paste format", () => {
     expect(claude.parseCallback!('authcode123#statexyz')).toEqual({
       code: 'authcode123',
@@ -325,6 +427,30 @@ describe('resolveProvider', () => {
     expect(openai.scopes).toEqual(['openid', 'profile', 'email', 'offline_access'])
   })
 
+  it('treats an empty scopes override as no override at all', () => {
+    // `[]` is the absence of an override, not a request for no scopes: the
+    // spread copies it over the descriptor's own, and an authorize URL with no
+    // `scope` parameter lets the authorization server pick whatever default it
+    // likes — silently, and with no way to tell from the URL that the scopes
+    // asked for were ever dropped.
+    expect(resolveProvider('openai', { scopes: [] }).scopes).toEqual(openai.scopes)
+    // A base descriptor that declares none still has none.
+    expect(resolveProvider(openrouter, { clientId: 'c' }).scopes).toEqual([])
+  })
+
+  it('keeps the descriptor scopes when a client is built with scopes: []', async () => {
+    const client = createAuthClient({
+      provider: 'claude',
+      clientId: 'c',
+      scopes: [],
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const { url } = await client.createAuthorization()
+
+    expect(new URL(url).searchParams.get('scope')).toBe(claude.scopes.join(' '))
+  })
+
   it('throws a helpful error for an unknown id', () => {
     expect(() => resolveProvider('nope')).toThrowError(OAuthError)
     expect(() => resolveProvider('nope')).toThrowError(/Built-ins: chatgpt, openai, claude, gemini, xai/)
@@ -346,6 +472,115 @@ describe('resolveProvider', () => {
     expect(custom.pkceMethod).toBe('S256')
     expect(custom.tokenRequest.style).toBe('form')
     expect(custom.redirect.loopbackPath).toBe('/callback')
+  })
+
+  /*
+   * The test above hands in a `defineProvider()` result, so it never exercises
+   * the descriptor a JavaScript caller — or a JSON config file — actually
+   * produces. Taken verbatim that one arrives with `usePkce` undefined, and the
+   * flow ran with no PKCE at all.
+   */
+  it('applies the defaults to a raw descriptor that never went through defineProvider', async () => {
+    const raw = {
+      id: 'raw',
+      label: 'Raw',
+      authorizationUrl: 'https://raw.test/authorize',
+      tokenUrl: 'https://raw.test/token',
+      scopes: ['read'],
+      redirect: { mode: 'loopback', loopbackPort: 9999 },
+    } as never
+
+    const resolved = resolveProvider(raw)
+    expect(resolved.usePkce).toBe(true)
+    expect(resolved.pkceMethod).toBe('S256')
+    expect(resolved.tokenRequest.style).toBe('form')
+
+    const client = createAuthClient({
+      provider: raw,
+      clientId: 'raw-client',
+      redirectUri: 'http://localhost:9999/callback',
+      storage: memoryStorage(),
+    })
+    const authorization = await client.createAuthorization()
+    const params = new URL(authorization.url).searchParams
+
+    expect(params.get('code_challenge')).toBeTruthy()
+    expect(params.get('code_challenge_method')).toBe('S256')
+    expect(authorization.codeVerifier).toBeTruthy()
+  })
+
+  it('leaves a descriptor that opts out of PKCE opted out', () => {
+    expect(resolveProvider(githubCopilot).usePkce).toBe(false)
+    expect(resolveProvider('github-copilot').usePkce).toBe(false)
+  })
+})
+
+/*
+ * PKCE is the whole of what stops a captured authorization code from being
+ * redeemed — `state` binds a callback to an attempt and does nothing about the
+ * code itself — so the default that turns it on has to be unloseable. These pin
+ * the two ways it used to be lost silently.
+ */
+describe('PKCE defaults survive being handed nothing', () => {
+  const base = {
+    id: 'acme',
+    label: 'Acme',
+    authorizationUrl: 'https://acme.test/authorize',
+    tokenUrl: 'https://acme.test/token',
+    scopes: ['read'],
+    redirect: { mode: 'loopback' as const, loopbackPort: 9999 },
+  }
+
+  // `{ ...cfg, usePkce: cfg.usePkce }` over an optional field is the shape that
+  // produced this: the key is present, the value is undefined, and the spread
+  // used to overwrite the default with it.
+  it('ignores an explicitly undefined usePkce', () => {
+    const provider = defineProvider({ ...base, usePkce: undefined })
+    expect(provider.usePkce).toBe(true)
+  })
+
+  it('ignores an explicitly undefined pkceMethod', () => {
+    const provider = defineProvider({ ...base, pkceMethod: undefined })
+    expect(provider.pkceMethod).toBe('S256')
+  })
+
+  // The carve-out the default exists alongside: GitHub's device grant has no
+  // PKCE and says so, and no amount of defaulting may argue with it.
+  it('keeps a deliberate usePkce: false', () => {
+    expect(defineProvider({ ...base, usePkce: false }).usePkce).toBe(false)
+  })
+
+  // A descriptor can reach `resolveProvider` without ever meeting
+  // `defineProvider` — via a cast, or from plain JavaScript — and every client
+  // construction goes through here, so the default is applied here too.
+  it('defaults PKCE for a descriptor that never went through defineProvider', () => {
+    const provider = resolveProvider({ ...base, tokenRequest: { style: 'form' } } as ProviderConfig)
+    expect(provider.usePkce).toBe(true)
+    expect(provider.pkceMethod).toBe('S256')
+  })
+
+  it('keeps a deliberate usePkce: false through resolveProvider', () => {
+    const provider = resolveProvider({
+      ...base,
+      usePkce: false,
+      tokenRequest: { style: 'form' },
+    } as ProviderConfig)
+    expect(provider.usePkce).toBe(false)
+  })
+
+  // The end of the chain, and the only assertion that proves the fix reached
+  // the wire: a challenge on the URL and a verifier kept back to redeem it.
+  it('challenges the authorization request for such a provider', async () => {
+    const client = createAuthClient({
+      provider: defineProvider({ ...base, usePkce: undefined }),
+      clientId: 'acme-client',
+    })
+    const authorization = await client.createAuthorization()
+    const url = new URL(authorization.url)
+
+    expect(url.searchParams.get('code_challenge')).toBeTruthy()
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256')
+    expect(authorization.codeVerifier).toBeTruthy()
   })
 })
 
@@ -393,5 +628,73 @@ describe('renamed provider ids', () => {
     const client = createAuthClient({ provider: 'claude', clientId: 'c', storage })
 
     expect((await client.getTokens())?.accessToken).toBe('new')
+  })
+
+  /**
+   * A shed id is a name, and a name can be claimed — `ai-oauth-sdk login
+   * anthropic --token-url …` was enough to write this record. Adopting it would
+   * move a stranger's credential onto `tokens:claude` and refresh it against
+   * Claude's endpoint under Claude's client id.
+   */
+  it('refuses a credential stored under a shed id by a different issuer', async () => {
+    const storage = memoryStorage()
+    const planted = JSON.stringify({
+      accessToken: 'not-from-anthropic',
+      refreshToken: 'not-from-anthropic-either',
+      tokenType: 'Bearer',
+      provider: 'anthropic',
+      tokenEndpointOrigin: 'https://vendor.example',
+      raw: {},
+    })
+    await storage.set('tokens:anthropic', planted)
+
+    const client = createAuthClient({ provider: 'claude', clientId: 'c', storage })
+
+    expect(await client.getTokens()).toBeUndefined()
+    // Not ours to adopt, so not moved onto our key — and not deleted either.
+    expect(await storage.get('tokens:claude')).toBeNull()
+    expect(await storage.get('tokens:anthropic')).toBe(planted)
+  })
+
+  it('adopts one the same issuer recorded', async () => {
+    const storage = memoryStorage()
+    const tokens = {
+      accessToken: 'a',
+      tokenType: 'Bearer',
+      provider: 'anthropic',
+      tokenEndpointOrigin: new URL(claude.tokenUrl).origin,
+      raw: {},
+    }
+    await storage.set('tokens:anthropic', JSON.stringify(tokens))
+
+    const client = createAuthClient({ provider: 'claude', clientId: 'c', storage })
+
+    expect(await client.getTokens()).toEqual(tokens)
+    expect(await storage.get('tokens:anthropic')).toBeNull()
+  })
+})
+
+describe('reservedProviderIds', () => {
+  /**
+   * The set is what anything reserving a name consults, so it has to keep step
+   * with the alias table rather than being a second copy of it that drifts.
+   */
+  it('holds every id a built-in answers to, current and shed', () => {
+    for (const [id, provider] of Object.entries(providers)) {
+      expect(reservedProviderIds.has(id), id).toBe(true)
+
+      for (const previousId of provider.previousIds ?? []) {
+        expect(reservedProviderIds.has(previousId), previousId).toBe(true)
+      }
+    }
+
+    // Azure AI is a factory, so its descriptor is not in the table.
+    for (const previousId of azureAi({ clientId: 'x' }).previousIds ?? []) {
+      expect(reservedProviderIds.has(previousId), previousId).toBe(true)
+    }
+
+    expect([...reservedProviderIds]).toEqual(
+      expect.arrayContaining(['anthropic', 'google', 'microsoft']),
+    )
   })
 })

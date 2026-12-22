@@ -1,3 +1,4 @@
+import type { OAuthError } from './errors.js'
 import type { PkceMethod } from './pkce.js'
 
 /** Minimal `fetch` shape, so callers can inject a proxy/instrumented client. */
@@ -47,6 +48,17 @@ export interface TokenSet {
   clientId?: string
   /** The provider this token belongs to. */
   provider: string
+  /**
+   * Origin of the token endpoint that issued this record, e.g.
+   * `https://oauth.example.com`.
+   *
+   * Written by `AuthClient.setTokens()`, and read only when a client considers
+   * adopting a record stored under an id it used to have: a provider id is a
+   * name, and a name a built-in has shed can be claimed by something that is
+   * not the same issuer. Absent on records written before this field existed,
+   * which is the genuine-rename window and is accepted as such.
+   */
+  tokenEndpointOrigin?: string
   /**
    * The untouched token-endpoint response, for provider-specific fields.
    *
@@ -432,6 +444,34 @@ export type ProviderInput = Omit<ProviderConfig, 'usePkce' | 'pkceMethod' | 'tok
 
 
 /**
+ * What a `logout()` actually did.
+ *
+ * Revocation is reported rather than implied, because "the caller asked to
+ * revoke" and "the provider revoked" are different facts and the interesting
+ * cases are the ones where they diverge: a provider that declares no
+ * revocation endpoint, and one whose endpoint refused. `logout()` swallows a
+ * failed revocation — a user who asked to sign out must not stay signed in
+ * because the provider was down — so this is the only place that outcome is
+ * visible.
+ */
+export interface LogoutResult {
+  /** The stored credential was removed. */
+  signedOut: boolean
+  /**
+   * What happened to revocation.
+   *
+   * `nothing-to-revoke` is its own answer rather than a kind of success:
+   * signing out of a provider you were not signed into posts nothing, and
+   * reporting that as `revoked` would be the same false assurance this type
+   * exists to remove.
+   */
+  revocation: 'not-requested' | 'revoked' | 'unsupported' | 'nothing-to-revoke' | 'failed'
+  /** Present only when revocation === 'failed'. */
+  revocationError?: OAuthError
+}
+
+
+/**
  * A started-but-unfinished login, keyed by `state`.
  *
  * Persisting this is what lets the flow survive a process boundary — a full
@@ -441,6 +481,13 @@ export type ProviderInput = Omit<ProviderConfig, 'usePkce' | 'pkceMethod' | 'tok
 export interface PendingAuthorization {
   state: string
   provider: string
+  /**
+   * Origin of the token endpoint the flow will be redeemed at. Same field, same
+   * reason, as {@link TokenSet.tokenEndpointOrigin}: `provider` alone is a name,
+   * and a client that honours a previous name has to agree on more than that
+   * before it exchanges the code.
+   */
+  tokenEndpointOrigin?: string
   redirectUri: string
   codeVerifier?: string
   /** OpenID Connect nonce sent with this attempt, for providers that use one. */
@@ -459,6 +506,26 @@ export interface ReceiverContext {
   /** Opens a URL however the runtime prefers (spawn browser, `location.assign`). */
   openUrl?: (url: string) => void | Promise<void>
   signal?: AbortSignal
+  /**
+   * Whether whoever started this receiver will go on to call `present()`.
+   *
+   * A receiver that matches callbacks against the `state` it presented has
+   * nothing to match on until `present()` has run, and `start()` and
+   * `present()` are separated by a `createAuthorization()` that does real
+   * storage I/O. What it should do in that window depends on something it
+   * cannot see: `login()` always presents, so a callback arriving first cannot
+   * be legitimate — no authorization URL has been handed to anyone yet — and
+   * must be refused; a caller driving `start()` on its own may never present
+   * at all, and holding it to a comparison that will never have a value would
+   * break it outright. So the starter says which it is, and absent means the
+   * second, because that is the behaviour every existing caller already has.
+   *
+   * A receiver that wraps another one has to forward this, and the default
+   * being the permissive answer means forgetting to costs nothing visible
+   * while reopening the window for the receiver inside it. Build the inner
+   * context by spreading this one where you can.
+   */
+  presents?: boolean
 }
 
 export interface CallbackResult {

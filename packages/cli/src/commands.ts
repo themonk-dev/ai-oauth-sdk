@@ -7,6 +7,7 @@ import {
   providers,
   publicClientIds,
   publicClientSecrets,
+  reservedProviderIds,
   resolveProvider,
   type AuthClient,
   type ProviderConfig,
@@ -24,7 +25,7 @@ import {
 } from '@ai-oauth-sdk/node'
 
 import { flagBoolean, flagNumber, flagString, type ParsedArgs } from './args.js'
-import { bold, cyan, dim, formatExpiry, info, output, outputJson, success, table, warn } from './output.js'
+import { bold, cyan, dim, formatExpiry, info, output, outputJson, plain, success, table, warn } from './output.js'
 
 export class CliError extends Error {
   constructor(
@@ -42,6 +43,30 @@ interface CommandContext {
 }
 
 /**
+ * Own-property lookups against the built-in maps.
+ *
+ * `providers`, `publicClientIds` and `publicClientSecrets` are plain object
+ * literals, so `providerId in providers` and `publicClientIds[providerId]`
+ * both walk `Object.prototype`. A provider id is a string a user typed, and
+ * `constructor`, `toString`, `valueOf` and `__proto__` are all names someone
+ * can type: with a bare read `resolveClientId('constructor')` hands back the
+ * `Object` *function* where the signature promises a string, and
+ * `logout constructor` reported "✓ Signed out of undefined." instead of
+ * refusing an id nobody has ever registered. Neither map fails safe on its own,
+ * so every lookup goes through these two helpers, and a name that is not a key
+ * somebody wrote is treated as absent — the same way `frobnicate` is.
+ */
+function isBuiltIn(providerId: string): boolean {
+  return reservedProviderIds.has(providerId)
+}
+
+function lookup(map: object, providerId: string): string | undefined {
+  return Object.hasOwn(map, providerId)
+    ? (map as Record<string, string | undefined>)[providerId]
+    : undefined
+}
+
+/**
  * Builds a provider from `--authorize-url`/`--token-url`, so the CLI works with
  * any OAuth 2.0 provider, not only the built-ins.
  *
@@ -54,9 +79,20 @@ interface CommandContext {
  * refresh token and Google's published client secret to whatever endpoint was
  * named, and reports success. Nobody points a built-in at a different token
  * endpoint meaning that; they mean "a provider of my own", which needs an id of
- * its own. The rest of the file already draws that line — `recallProvider` is
- * guarded by the same check on the next line, and `login` refuses to
+ * its own. The rest of the file already draws that line — `login` refuses to
  * `rememberProvider` a built-in id — so this closes the one path that was not.
+ *
+ * The reserved set is `reservedProviderIds`, not `providers`, because a name a
+ * built-in has *shed* buys the same thing. `claude` reads `tokens:anthropic`
+ * and completes a flow started as `anthropic`, so `login anthropic
+ * --authorize-url … --token-url …` built exactly the descriptor above under a
+ * key `claude` answers to: `token claude` then printed a token nobody signed in
+ * for, and a refresh POSTed the app's refresh token to the named endpoint.
+ * `id in providers` holds only the current ids, so all three shed ones sailed
+ * through.
+ *
+ * A remembered custom id is the same hazard with a different owner for the
+ * "known endpoints"; `assertEndpointsMatch` covers that one.
  */
 function customProvider(providerId: string, args: ParsedArgs): ProviderConfig | undefined {
   const authorizationUrl = flagString(args.flags, 'authorize-url')
@@ -66,9 +102,9 @@ function customProvider(providerId: string, args: ParsedArgs): ProviderConfig | 
     return undefined
   }
 
-  if (providerId in providers) {
+  if (isBuiltIn(providerId)) {
     throw new CliError(
-      `"${providerId}" is a built-in provider — --authorize-url/--token-url would point it at ` +
+      `"${providerId}" is a built-in provider id — --authorize-url/--token-url would point it at ` +
         'different endpoints while it still uses the credentials stored under that id.',
       `Give the custom provider an id of its own, e.g. ai-oauth-sdk login ${providerId}-staging --authorize-url … --token-url …`,
     )
@@ -107,6 +143,25 @@ function storageFor(args: ParsedArgs) {
 }
 
 /**
+ * Where a custom provider's descriptor lives, keyed the way its tokens are.
+ *
+ * Tokens are stored per account — `tokens:<id>` for the default one,
+ * `tokens:<id>:<account>` for a named one — and the descriptor records the
+ * endpoints *that* credential was minted against, so it has to be keyed
+ * alongside it. A single `provider:<id>` shared by every account is rewritten
+ * by whichever account signed in last, which turns the endpoint check upside
+ * down: an account whose own endpoints no longer match the shared descriptor is
+ * refused its correct invocation, while the same command with no flags at all
+ * runs its credential against the *other* account's endpoints — exactly the
+ * hazard the check exists to close.
+ */
+function descriptorKey(providerId: string, args: ParsedArgs): string {
+  const accountKey = flagString(args.flags, 'account')
+
+  return PROVIDER_KEY_PREFIX + providerId + (accountKey ? `:${accountKey}` : '')
+}
+
+/**
  * Remembers a custom provider's descriptor next to its tokens.
  *
  * Without this, `ai-oauth-sdk login acme --authorize-url … --token-url …` would
@@ -120,14 +175,27 @@ function storageFor(args: ParsedArgs) {
  */
 async function rememberProvider(provider: ProviderConfig, args: ParsedArgs): Promise<void> {
   const { clientSecret: _omitted, ...withoutSecret } = provider
-  await storageFor(args).set(PROVIDER_KEY_PREFIX + provider.id, JSON.stringify(withoutSecret))
+  await storageFor(args).set(descriptorKey(provider.id, args), JSON.stringify(withoutSecret))
 }
 
+/**
+ * Reads back the descriptor for this id and account.
+ *
+ * Descriptors written before they were keyed per account sit at the unsuffixed
+ * `provider:<id>`, and an account that has not signed in since is still
+ * resolvable only through them, so that key is the fallback — never the
+ * preference, since a per-account descriptor is the one that actually describes
+ * the credential in hand.
+ */
 async function recallProvider(
   providerId: string,
   args: ParsedArgs,
 ): Promise<ProviderConfig | undefined> {
-  const stored = await storageFor(args).get(PROVIDER_KEY_PREFIX + providerId)
+  const storage = storageFor(args)
+  const key = descriptorKey(providerId, args)
+  const legacyKey = PROVIDER_KEY_PREFIX + providerId
+  const stored =
+    (await storage.get(key)) ?? (key === legacyKey ? undefined : await storage.get(legacyKey))
 
   if (!stored) {
     return undefined
@@ -140,6 +208,142 @@ async function recallProvider(
   }
 }
 
+/** The endpoint flags that have to agree with what a session was minted against. */
+const COMPARED_ENDPOINTS = [
+  ['authorizationUrl', '--authorize-url'],
+  ['tokenUrl', '--token-url'],
+] as const
+
+/**
+ * One endpoint reduced to what actually decides where a credential goes.
+ *
+ * `undefined` for anything that is not a URL, which has no canonical form to
+ * compare.
+ */
+function canonicalEndpoint(endpoint: string): string | undefined {
+  let parsed: URL
+
+  try {
+    parsed = new URL(endpoint)
+  } catch {
+    return undefined
+  }
+
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/$/, '')}${parsed.search}${parsed.hash}`
+}
+
+/**
+ * Whether two spellings name the same endpoint.
+ *
+ * Compared as URLs rather than as strings, because the differences that carry
+ * no meaning — host case, an explicit default port, a trailing slash on the
+ * path — are exactly the ones a saved command line collects, and refusing them
+ * breaks working scripts without protecting anybody. `URL` lowercases the
+ * scheme and host and drops a default port; the one further liberty taken here
+ * is a single trailing slash, since `/token` and `/token/` are the same
+ * resource to every server that serves either.
+ *
+ * Everything that could send the credential somewhere else still counts:
+ * scheme, host, port, path, query and fragment. Something unparseable is
+ * compared verbatim rather than waved through.
+ */
+function sameEndpoint(stored: string, given: string): boolean {
+  const canonicalStored = canonicalEndpoint(stored)
+  const canonicalGiven = canonicalEndpoint(given)
+
+  if (canonicalStored === undefined || canonicalGiven === undefined) {
+    return stored === given
+  }
+
+  return canonicalStored === canonicalGiven
+}
+
+/**
+ * Refuses to run a stored session against endpoints it was not signed in
+ * against.
+ *
+ * `customProvider` only guards built-in ids, on the reasoning that a built-in's
+ * credentials are not the flags' to re-aim. A remembered custom provider is in
+ * exactly the same position: the descriptor records the endpoints the session's
+ * tokens were minted against (see `descriptorKey`), and the flags rebuild
+ * the descriptor around that same id. So `refresh acme --token-url <other>`
+ * loaded `tokens:acme` and POSTed the refresh token to `<other>` — no warning,
+ * exit 0, and the response overwrote the stored tokens. Nothing exotic gets
+ * there: a script or a copied command line that carries the login flags forward
+ * with one host edited to a staging box, a proxy, or a typo.
+ *
+ * A flat refusal would be wrong, though — providers do move endpoints, so
+ * changing a custom provider's token URL has to stay possible. What cannot stay
+ * possible is doing it *by accident with the old credential in hand*, so the
+ * deliberate path is `login`, which mints a fresh credential against the new
+ * endpoints and re-remembers them (see `checkEndpoints` below). Every other
+ * command that spends the credential is refused.
+ *
+ * A descriptor missing the URL under comparison is refused too. "No stored
+ * endpoint" is not "no opinion": the check cannot be run, and the command would
+ * still POST the stored credential to whatever the flag names — which is the
+ * whole thing being prevented.
+ */
+function assertEndpointsMatch(
+  providerId: string,
+  remembered: ProviderConfig,
+  supplied: ProviderConfig,
+): void {
+  for (const [field, flag] of COMPARED_ENDPOINTS) {
+    const stored = remembered[field]
+    const given = supplied[field]
+
+    if (!given) {
+      continue
+    }
+
+    if (!stored) {
+      throw new CliError(
+        `The descriptor stored for "${providerId}" records no ${field}, so ${flag} ${given} ` +
+          'cannot be checked against the endpoint that issued the stored credential — and this ' +
+          'command would send that credential to it.',
+        `Drop the endpoint flags, or, to use these ones, sign in against them deliberately: ` +
+          `ai-oauth-sdk login ${providerId} ${flag} ${given} …`,
+      )
+    }
+
+    if (!sameEndpoint(stored, given)) {
+      throw new CliError(
+        `${flag} does not match the endpoint "${providerId}" was signed in against: ` +
+          `stored ${stored}, given ${given}. The credential stored for "${providerId}" was ` +
+          'issued by the first, and this command would send it to the second.',
+        `Drop the endpoint flags to use the stored ones, or, if ${providerId} really has moved, ` +
+          `sign in against the new endpoints deliberately: ai-oauth-sdk login ${providerId} ${flag} ${given} …`,
+      )
+    }
+  }
+}
+
+/**
+ * The descriptor a command runs against, for an id that is not a built-in.
+ *
+ * Endpoint flags win, as they always have — but only once they have been
+ * checked against the descriptor remembered at login. Pass
+ * `checkEndpoints: false` for a command that spends no stored credential at
+ * either endpoint: `login`, which mints a new one against them, and `logout`,
+ * which spends nothing at all.
+ */
+async function describeProvider(
+  providerId: string,
+  args: ParsedArgs,
+  options: { checkEndpoints?: boolean } = {},
+): Promise<ProviderConfig | undefined> {
+  const supplied = customProvider(providerId, args)
+  const remembered =
+    isBuiltIn(providerId) ? undefined : await recallProvider(providerId, args)
+
+  if (supplied && remembered && options.checkEndpoints !== false) {
+    assertEndpointsMatch(providerId, remembered, supplied)
+  }
+
+  return supplied ?? remembered
+}
+
 /**
  * Resolves the client id for a command.
  *
@@ -148,10 +352,7 @@ async function recallProvider(
  * choice once, here, on the user's behalf. `--client-id` always wins.
  */
 function resolveClientId(providerId: string, args: ParsedArgs): string | undefined {
-  return (
-    flagString(args.flags, 'client-id') ??
-    (publicClientIds as Record<string, string | undefined>)[providerId]
-  )
+  return flagString(args.flags, 'client-id') ?? lookup(publicClientIds, providerId)
 }
 
 /**
@@ -164,19 +365,21 @@ function resolveClientId(providerId: string, args: ParsedArgs): string | undefin
  * the exchange without it, and an installed-app secret is non-confidential by
  * design. Either channel overrides it.
  */
-async function clientFor(providerId: string, args: ParsedArgs): Promise<AuthClient> {
+async function clientFor(
+  providerId: string,
+  args: ParsedArgs,
+  options: { checkEndpoints?: boolean } = {},
+): Promise<AuthClient> {
   const clientId = resolveClientId(providerId, args)
   const clientSecret =
     flagString(args.flags, 'client-secret') ??
     process.env['AI_OAUTH_SDK_CLIENT_SECRET'] ??
-    (publicClientSecrets as Record<string, string | undefined>)[providerId]
+    lookup(publicClientSecrets, providerId)
   const accountKey = flagString(args.flags, 'account')
   const authDir = flagString(args.flags, 'auth-dir')
   const scopes = flagString(args.flags, 'scopes')
 
-  const custom =
-    customProvider(providerId, args) ??
-    (providerId in providers ? undefined : await recallProvider(providerId, args))
+  const custom = await describeProvider(providerId, args, options)
 
   try {
     return createNodeAuthClient({
@@ -226,6 +429,37 @@ function describeFlow(provider: ProviderConfig): string {
   return provider.redirect.mode
 }
 
+/**
+ * The provider id every command keys its work on.
+ *
+ * `:` is refused, because it is the credential store's own separator rather
+ * than an ordinary character. Core builds the token key as `tokens:<id>` and,
+ * when `--account` is given, appends `:<account>` (`AuthClient#keyFor`), so
+ * `openai:work` and `openai --account work` are not two providers — they are
+ * one record under two spellings. Remembered custom descriptors are keyed the
+ * same way, as `provider:<id>`.
+ *
+ * That aliasing is what made the guard on `--authorize-url`/`--token-url`
+ * bypassable. `customProvider` refuses a built-in id so that nobody can point
+ * one at endpoints of their own while it keeps using the credentials stored
+ * under that id — but it tests `providerId in providers`, an exact string
+ * match. `openai` is refused; `openai:work` is not a key of `providers`, so it
+ * was accepted as a provider of its own and built a descriptor that
+ * nevertheless read and wrote the session `login openai --account work` had
+ * stored. `ai-oauth-sdk refresh openai:work --token-url https://…` therefore
+ * posted a live refresh token to whatever endpoint the flags named, wrote the
+ * answer back over the real session, and exited 0 printing a success tick —
+ * after which the user's own `token openai --account work` handed their scripts
+ * the access token that endpoint had issued, with `list` showing nothing out of
+ * place.
+ *
+ * The check belongs here rather than in `customProvider` alone. Every
+ * provider-taking command resolves its argument through this one function, and
+ * an id that aliases another's storage key is wrong on all of them — `logout`
+ * and `whoami` reach the same record without ever touching an endpoint flag.
+ * `--account` is how a second session under one provider is named, which is
+ * what the hint points at.
+ */
 function requireProvider(args: ParsedArgs, command: string): string {
   const providerId = args.positionals[0]
 
@@ -233,6 +467,20 @@ function requireProvider(args: ParsedArgs, command: string): string {
     throw new CliError(
       `Missing provider for "${command}".`,
       `Try: ai-oauth-sdk ${command} openai    (see: ai-oauth-sdk providers)`,
+    )
+  }
+
+  if (providerId.includes(':')) {
+    const [base, ...rest] = providerId.split(':')
+    const account = rest.join(':')
+
+    throw new CliError(
+      `Invalid provider id "${providerId}": ":" separates the provider from the account in the ` +
+        'credential store, so an id containing one names another provider\'s records rather than ' +
+        'a provider of its own.',
+      base && account
+        ? `Try: ai-oauth-sdk ${command} ${base} --account ${account}`
+        : 'Use --account to keep several sessions under one provider.',
     )
   }
 
@@ -248,10 +496,15 @@ function requireProvider(args: ParsedArgs, command: string): string {
  * coming. That also makes `--paste` impossible for those providers, and the
  * combination is rejected here rather than in `pickReceiver`, which the
  * device-only path never reaches.
+ *
+ * This is the one command that may point an already-remembered custom provider
+ * at different endpoints: it spends no stored credential, and the descriptor it
+ * remembers below is the new one. That makes it the deliberate way to follow a
+ * provider that has moved.
  */
 export async function login({ args, json }: CommandContext): Promise<void> {
   const providerId = requireProvider(args, 'login')
-  const client = await clientFor(providerId, args)
+  const client = await clientFor(providerId, args, { checkEndpoints: false })
   const provider = client.provider
 
   if (provider.experimental) {
@@ -262,7 +515,7 @@ export async function login({ args, json }: CommandContext): Promise<void> {
     warn(provider.access.note)
   }
 
-  if (!(providerId in providers)) {
+  if (!isBuiltIn(providerId)) {
     await rememberProvider(provider, args)
   }
 
@@ -304,7 +557,10 @@ export async function login({ args, json }: CommandContext): Promise<void> {
 /** Renders the account suffix on the sign-in line, when the token identifies one. */
 function describeAccount(tokens: TokenSet): string {
   if (tokens.email) {
-    return ` as ${cyan(tokens.email)}`
+    /* Straight out of an id_token the provider signed. This lands on the
+       "Signed in to …" line, which is the one an escape sequence would most
+       want to forge, so it is stripped like every other provider string. */
+    return ` as ${cyan(plain(tokens.email))}`
   }
 
   if (tokens.accountId) {
@@ -411,8 +667,11 @@ async function loginWithDevice(client: AuthClient, timeoutMs?: number): Promise<
           info('')
         }
 
-        info(`  Open ${cyan(device.verificationUriComplete ?? device.verificationUri)}`)
-        info(`  Enter code ${bold(device.userCode)}`)
+        /* Both come off the device-authorization response, so both are the
+           provider's text rather than ours; stripped before the colour goes
+           on, so our own escapes survive and theirs do not. */
+        info(`  Open ${cyan(plain(device.verificationUriComplete ?? device.verificationUri))}`)
+        info(`  Enter code ${bold(plain(device.userCode))}`)
         info('')
         info(dim('  Waiting for approval…'))
       },
@@ -479,9 +738,13 @@ export async function whoami({ args, json }: CommandContext): Promise<void> {
   }
 
   info(`${bold(client.provider.label)}`)
-  info(`  account   ${tokens.email ?? tokens.accountId ?? dim('unknown')}`)
+  /* `email` and `accountId` are read out of an id_token the provider signed,
+     so they are its text, not ours; `dim('unknown')` is ours and keeps its
+     escapes. */
+  const account = tokens.email ?? tokens.accountId
+  info(`  account   ${account === undefined ? dim('unknown') : plain(account)}`)
   info(`  expires   ${formatExpiry(tokens.expiresAt)}`)
-  info(`  scopes    ${tokens.scope ?? dim('n/a')}`)
+  info(`  scopes    ${tokens.scope === undefined ? dim('n/a') : plain(tokens.scope)}`)
   info(`  refresh   ${tokens.refreshToken ? 'available' : dim('none')}`)
 }
 
@@ -538,29 +801,83 @@ export async function list({ args, json }: CommandContext): Promise<void> {
  * A custom provider's descriptor is written at login so later commands can
  * resolve the id. Once the tokens are gone it is orphaned, so it goes too —
  * otherwise `logout` leaves the credential file dirtier than it found it.
+ *
+ * A named account's own descriptor goes with that account. The unsuffixed one
+ * is shared: it is the default account's, and the fallback for sessions stored
+ * before descriptors were kept per account. So it goes only when no session for
+ * the provider is left, which is asked of the store rather than of the flags.
+ *
+ * This is the one credential-spending-looking command exempt from the endpoint
+ * check, because it spends nothing at either endpoint — `--revoke` talks to
+ * `revocationUrl`, which is not among the compared flags. Refusing it would
+ * only take away the command a user reaches for to clean up after a descriptor
+ * that has gone wrong, and it is the command a script is most likely to run
+ * with the whole flag set copied from `login`.
+ *
+ * `revoked` reports what the provider did, not what was asked for. It used to
+ * be `--revoke` echoed back, which was wrong in both of the cases that matter:
+ * most built-ins declare no revocation endpoint at all, and one that does can
+ * answer 5xx — `AuthClient.logout` swallows that so the user is still signed
+ * out locally. Either way the refresh token is still live at the provider,
+ * while `revoked: true` told an offboarding script it was dead. The local
+ * tokens are gone by then, so there is not even a credential left to retry
+ * with; saying so on stderr is the least that is owed.
  */
 export async function logout({ args, json }: CommandContext): Promise<void> {
   const providerId = requireProvider(args, 'logout')
-  const client = await clientFor(providerId, args)
+  const client = await clientFor(providerId, args, { checkEndpoints: false })
   const shouldRevoke = flagBoolean(args.flags, 'revoke')
 
   if (shouldRevoke && !client.provider.revocationUrl) {
     warn(`${client.provider.label} has no revocation endpoint — clearing locally only.`)
   }
 
-  await client.logout(shouldRevoke ? { revoke: true } : {})
+  const result = await client.logout(shouldRevoke ? { revoke: true } : {})
 
-  if (!(providerId in providers) && !flagString(args.flags, 'account')) {
-    await storageFor(args).delete(PROVIDER_KEY_PREFIX + providerId)
+  if (result.revocation === 'failed') {
+    warn(
+      `${client.provider.label} refused the revocation — the token is still live there. ` +
+        `(${result.revocationError?.message ?? 'unknown error'})`,
+    )
+  }
+
+  if (!isBuiltIn(providerId)) {
+    const storage = storageFor(args)
+    const sharedKey = PROVIDER_KEY_PREFIX + providerId
+    const ownKey = descriptorKey(providerId, args)
+
+    if (ownKey !== sharedKey) {
+      await storage.delete(ownKey)
+    }
+
+    const remaining = await listStoredSessions(storage)
+
+    if (!remaining.some((session) => session.provider === providerId)) {
+      await storage.delete(sharedKey)
+    }
   }
 
   if (json) {
-    outputJson({ provider: providerId, signedOut: true, revoked: shouldRevoke })
+    outputJson({
+      provider: providerId,
+      signedOut: result.signedOut,
+      revoked: result.revocation === 'revoked',
+      revocation: result.revocation,
+      revocationError: result.revocationError
+        ? { code: result.revocationError.code, message: result.revocationError.message }
+        : null,
+    })
 
     return
   }
 
   success(`Signed out of ${client.provider.label}.`)
+
+  if (result.revocation === 'revoked') {
+    info(dim('  token revoked at the provider'))
+  } else if (shouldRevoke) {
+    info(dim('  local tokens cleared; the token was not revoked at the provider'))
+  }
 }
 
 export async function refresh({ args, json }: CommandContext): Promise<void> {
@@ -592,7 +909,7 @@ function describeCredentials(id: string, provider: ProviderConfig): string {
     return 'none needed'
   }
 
-  if (id in publicClientIds) {
+  if (lookup(publicClientIds, id)) {
     return 'published id'
   }
 

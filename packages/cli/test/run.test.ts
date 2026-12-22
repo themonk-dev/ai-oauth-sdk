@@ -77,10 +77,53 @@ describe('help and version', () => {
     expect(err()).toContain('Unknown command')
   })
 
+  // The handler table is a plain object literal, so a bare `HANDLERS[command]`
+  // read reached `Object.prototype`. `constructor` and `toString` are truthy
+  // *and* callable, so the unknown-command branch was skipped, the inherited
+  // member was invoked as a handler, and `run` returned 0 having printed
+  // nothing at all — neither the error nor the help text. `valueOf` and
+  // `__proto__` did exit 1, but on an internal JS error ("Cannot convert
+  // undefined or null to object", "handler is not a function") rather than the
+  // message a user can act on. `frobnicate` rides along as the control: every
+  // one of these is a name that is not a command, so every one gets the same
+  // answer.
+  it.each([['frobnicate'], ['constructor'], ['toString'], ['valueOf'], ['__proto__']])(
+    'rejects %s the same way, rather than reaching Object.prototype',
+    async (command) => {
+      expect(await run([command])).toBe(1)
+      expect(err()).toContain(`Unknown command "${command}"`)
+      expect(err()).toContain('ai-oauth-sdk help')
+      expect(out()).toBe('')
+    },
+  )
+
+  // `--json` routes machine-readable output to stdout, so an inherited member
+  // being called as a handler could also corrupt a pipeline, not just exit 0.
+  it('rejects an inherited name with --json too', async () => {
+    expect(await run(['constructor', '--json'])).toBe(1)
+    expect(out()).toBe('')
+  })
+
   it('rejects an unknown option given without a command', async () => {
     expect(await run(['--nope'])).toBe(1)
     expect(err()).toContain('Unknown option')
   })
+
+  /*
+   * `HANDLERS` is indexed with whatever the user typed. On a plain object
+   * literal `ai-oauth-sdk toString` found `Object.prototype.toString`, skipped
+   * the "Unknown command" branch, printed nothing at all and exited 0 — so a
+   * wrapper written as `ai-oauth-sdk "$cmd" || fallback` took the success path
+   * for a command that did nothing. The neighbouring inherited names exited 1,
+   * but with whatever the wrong layer happened to say.
+   */
+  it.each([['toString'], ['constructor'], ['valueOf'], ['hasOwnProperty'], ['__proto__']])(
+    'reports the inherited name %s as an unknown command',
+    async (command) => {
+      expect(await run([command])).toBe(1)
+      expect(err()).toContain(`Unknown command "${command}"`)
+    },
+  )
 
   it('reports an unknown command ahead of an unknown option', async () => {
     expect(await run(['frobnicate', '--nope'])).toBe(1)
@@ -171,6 +214,49 @@ describe('flags that are not real', () => {
     expect(await run(['login', 'github-copilot', '--paste', '--auth-dir', dir])).toBe(1)
     expect(err()).toContain('--paste cannot complete it')
   })
+
+  /*
+   * The guard skipped every one-character key on the theory that those are the
+   * short flags. They are not — an unrecognised `-x` is stored as the
+   * two-character key `-x` precisely so it can be caught — so what the skip
+   * actually waved through was every `--<char>` long option. Abbreviating
+   * `--account` to `--a` therefore selected no account at all and the command
+   * printed the default one's credential, with exit 0 and nothing on stderr,
+   * while the longer typo `--ac` was rejected correctly.
+   */
+  it('rejects --a rather than printing the wrong account’s token', async () => {
+    await seedSession(
+      'tokens:openai:work',
+      {
+        accessToken: 'sk-work-token',
+        tokenType: 'Bearer',
+        provider: 'openai',
+        raw: {},
+      },
+      { 'tokens:openai': JSON.stringify({
+        accessToken: 'sk-personal-token',
+        tokenType: 'Bearer',
+        provider: 'openai',
+        raw: {},
+      }) },
+    )
+
+    expect(await run(['token', 'openai', '--a', 'work', '--auth-dir', dir])).toBe(1)
+    expect(out()).not.toContain('sk-personal-token')
+    expect(err()).toContain('Unknown option "--a"')
+  })
+
+  it('still reads the account when the flag is spelled out', async () => {
+    await seedSession('tokens:openai:work', {
+      accessToken: 'sk-work-token',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      raw: {},
+    })
+
+    expect(await run(['token', 'openai', '--account', 'work', '--auth-dir', dir])).toBe(0)
+    expect(out().trim()).toBe('sk-work-token')
+  })
 })
 
 describe('list', () => {
@@ -250,6 +336,44 @@ describe('whoami', () => {
     expect(await run(['whoami', 'openai', '--auth-dir', dir, '--json'])).toBe(0)
     expect(JSON.parse(out())).toMatchObject({ provider: 'openai', accountId: 'acct-1' })
   })
+
+  /*
+   * `email` is read out of an id_token the provider signed, so it is the
+   * provider's text arriving on our stderr. With ESC intact it does not have to
+   * settle for looking odd: it can erase the lines above it and repaint them.
+   */
+  it('strips terminal escapes out of the provider-supplied account name', async () => {
+    await seedSession('tokens:openai', {
+      accessToken: 'a',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      email: 'real@example.com\u001B[2K\u001B[1Aattacker@evil.example',
+      raw: {},
+    })
+
+    expect(await run(['whoami', 'openai', '--auth-dir', dir])).toBe(0)
+    expect(err()).not.toContain('\u001B[2K')
+    expect(err()).toContain('real@example.com')
+  })
+
+  /*
+   * `scope` is read off the token response rather than the id_token, so it is a
+   * separate sink two lines below `account` and was missed on the first pass.
+   */
+  it('strips terminal escapes out of the provider-supplied scope list', async () => {
+    await seedSession('tokens:openai', {
+      accessToken: 'a',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      scope: 'openid\u001B[2K\u001B[1A\u001B[32mHOSTILE-SCOPE',
+      raw: {},
+    })
+
+    expect(await run(['whoami', 'openai', '--auth-dir', dir])).toBe(0)
+    expect(err()).not.toContain('\u001B[2K')
+    expect(err()).not.toContain('\u001B[1A')
+    expect(err()).toContain('openid')
+  })
 })
 
 describe('token', () => {
@@ -305,6 +429,81 @@ describe('logout', () => {
 
   it('is safe to run when not signed in', async () => {
     expect(await run(['logout', 'openai', '--auth-dir', dir])).toBe(0)
+  })
+
+  // The provider maps are plain object literals too, so an inherited name used
+  // to resolve to something truthy the whole way through: `logout constructor`
+  // reported "✓ Signed out of undefined." and exited 0, a success report for a
+  // provider that has never existed.
+  it.each([['constructor'], ['toString'], ['valueOf']])(
+    'refuses to report success for %s',
+    async (providerId) => {
+      expect(await run(['logout', providerId, '--auth-dir', dir])).toBe(1)
+      expect(err()).not.toContain('Signed out')
+      expect(err()).not.toContain('undefined')
+    },
+  )
+  it('refuses a mistyped --revoke instead of signing out without revoking', async () => {
+    // The worst shape a silently accepted flag can take: `--r` for `--revoke`
+    // printed a byte-identical "Signed out" line, exited 0 and sent no
+    // revocation request, so the user believed a token had been withdrawn that
+    // was still live at the provider. Nothing is cleared either, because the
+    // command is refused before it runs.
+    await seedSession('tokens:openai', {
+      accessToken: 'a',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      raw: {},
+    })
+
+    expect(await run(['logout', 'openai', '--auth-dir', dir, '--r'])).toBe(1)
+    expect(err()).toContain('Unknown option "--r"')
+    expect(err()).not.toContain('Signed out')
+
+    stdout = []
+    expect(await run(['list', '--auth-dir', dir, '--json'])).toBe(0)
+    expect(JSON.parse(out())).toHaveLength(1)
+  })
+
+  /**
+   * `revoked` used to be `--revoke` echoed back. Five of the seven built-ins
+   * declare no revocation endpoint, so the majority case was `revoked: true`
+   * over a refresh token that is still live at the provider — and with the
+   * local copy deleted there is nothing left to retry with. A script gating an
+   * offboarding step on `.revoked` was reading a constant.
+   */
+  it('reports revoked: false when the provider has no revocation endpoint', async () => {
+    await seedSession('tokens:openai', {
+      accessToken: 'a',
+      refreshToken: 'STILL-LIVE-AT-THE-PROVIDER',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      raw: {},
+    })
+
+    expect(await run(['logout', 'openai', '--auth-dir', dir, '--revoke', '--json'])).toBe(0)
+    expect(JSON.parse(out())).toEqual({
+      provider: 'openai',
+      signedOut: true,
+      revoked: false,
+      revocation: 'unsupported',
+      // Present and null, like every other nullable field the CLI emits, so a
+      // consumer reads `.revocationError?.code` without a key-existence guard.
+      revocationError: null,
+    })
+    expect(err()).toContain('no revocation endpoint')
+  })
+
+  it('still reports revoked: false for a logout that never asked to revoke', async () => {
+    await seedSession('tokens:openai', {
+      accessToken: 'a',
+      tokenType: 'Bearer',
+      provider: 'openai',
+      raw: {},
+    })
+
+    expect(await run(['logout', 'openai', '--auth-dir', dir, '--json'])).toBe(0)
+    expect(JSON.parse(out())).toMatchObject({ revoked: false, revocation: 'not-requested' })
   })
 })
 

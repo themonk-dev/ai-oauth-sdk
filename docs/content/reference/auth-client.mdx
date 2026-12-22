@@ -167,6 +167,10 @@ already dead, so a usable stored token is taken instead.
   once.
 </Callout>
 
+A `logout()` while a refresh is in flight abandons it: the response is discarded rather than stored,
+and the call rejects with `aborted`. `AuthStore.refresh()` reads that as a user action and reports
+no error, the same way it treats a cancelled login.
+
 ### getTokens() and setTokens(tokens)
 
 Read and write the stored `TokenSet` directly. `setTokens` is what you want when migrating
@@ -205,6 +209,12 @@ await client.logout({ revoke: true }) // tell the provider too, where supported
 
 Local state is cleared either way. A failed revocation must not leave the user apparently still
 signed in.
+
+It returns what the revocation did: `{ signedOut: true, revocation, revocationError? }`, where
+`revocation` is `revoked`, `failed`, `unsupported`, `nothing-to-revoke` or `not-requested`.
+
+A refresh already on the wire is abandoned rather than waited for, so a response that lands
+afterwards cannot put the session back.
 
 ## Properties
 

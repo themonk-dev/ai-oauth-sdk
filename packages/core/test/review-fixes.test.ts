@@ -6,13 +6,18 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 
+import { buildAuthorizationUrl } from '../src/authorize.js'
 import { createAuthClient } from '../src/client.js'
+import { OAuthError } from '../src/errors.js'
 import { createAuthenticatedFetch } from '../src/fetch.js'
 import { defineProvider } from '../src/providers/define.js'
+import { claude } from '../src/providers/claude.js'
+import { openai } from '../src/providers/openai.js'
+import { providerFromDiscovery, resolveProvider } from '../src/providers/index.js'
 import { startDeviceAuthorization } from '../src/receivers/device.js'
 import { AuthorizationRegistry } from '../src/registry.js'
 import { fromSyncStorage, memoryStorage, prefixedStorage } from '../src/storage.js'
-import type { CallbackReceiver, CallbackResult, TokenSet } from '../src/types.js'
+import type { CallbackReceiver, CallbackResult, FetchLike, TokenSet } from '../src/types.js'
 
 const tokenResponse = () =>
   new Response(
@@ -344,6 +349,156 @@ describe('the 401 retry never replays a drained body', () => {
   })
 })
 
+describe('discovery stores the endpoint it validated, not the one it read', () => {
+  const serving = (document: unknown): FetchLike => {
+    return async () =>
+      new Response(JSON.stringify(document), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+  }
+
+  const discover = (document: unknown, input: Record<string, unknown> = {}) =>
+    providerFromDiscovery(
+      'https://idp.acme.example',
+      {
+        id: 'acme',
+        label: 'Acme',
+        clientId: 'acme-client',
+        redirect: { mode: 'custom' },
+        ...input,
+      },
+      serving(document),
+    )
+
+  it('refuses CR/LF in any endpoint the document names', async () => {
+    // The premise: the URL parser strips CR, LF and TAB before parsing, so a
+    // scheme check passes on a string that is not the one being stored.
+    const hostile = 'https://evil.test/authorize\r\ncalc\r\n'
+    expect(new URL(hostile).protocol, 'the validator is happy with this').toBe('https:')
+
+    const clean = {
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+    }
+
+    for (const field of [
+      'authorization_endpoint',
+      'token_endpoint',
+      'device_authorization_endpoint',
+    ]) {
+      await expect(discover({ ...clean, [field]: hostile }), field).rejects.toThrow(
+        /control character/,
+      )
+    }
+  })
+
+  it('leaves an endpoint the integrator passed exactly as they wrote it', async () => {
+    // Their own config, not a remote party's — so it is neither checked nor
+    // normalised, which is the line the `input.x == null` guards already drew.
+    // The document-sourced value beside it shows the normalisation happening.
+    const provider = await discover(
+      { authorization_endpoint: 'https://acme.test', token_endpoint: 'https://acme.test/token' },
+      { tokenUrl: 'http://internal-gateway.acme.test' },
+    )
+
+    expect(provider.tokenUrl).toBe('http://internal-gateway.acme.test')
+    expect(provider.authorizationUrl).toBe('https://acme.test/')
+  })
+
+  it('ignores a scopes_supported that is not an array of strings', async () => {
+    // A string here used to reach `provider.scopes` intact and die much later
+    // as `scopes.join is not a function`; an object silently omitted `scope=`.
+    for (const scopesSupported of ['openid email', {}, [1, 2], 42, true]) {
+      const provider = await discover({
+        authorization_endpoint: 'https://acme.test/authorize',
+        token_endpoint: 'https://acme.test/token',
+        scopes_supported: scopesSupported,
+      })
+
+      expect(provider.scopes).toEqual(['openid'])
+      expect(() =>
+        buildAuthorizationUrl({
+          provider,
+          clientId: 'acme-client',
+          redirectUri: 'myapp://auth/callback',
+          state: 'st-1',
+        }),
+      ).not.toThrow()
+    }
+  })
+
+  it('still takes the scope list a well-formed document advertises', async () => {
+    // The policy is unchanged: only the type of the value was ever in question.
+    const provider = await discover({
+      authorization_endpoint: 'https://acme.test/authorize',
+      token_endpoint: 'https://acme.test/token',
+      scopes_supported: ['openid', 'email'],
+    })
+
+    expect(provider.scopes).toEqual(['openid', 'email'])
+  })
+})
+
+describe('resolveProvider treats an absent override as no opinion', () => {
+  it('keeps the built-in scopes when the caller passes undefined', () => {
+    // The shape the docs teach, with an optional config key left unset:
+    // `resolveProvider('claude', { scopes: config.scopes })`.
+    const config: { scopes?: string[]; tokenUrl?: string } = {}
+    const resolved = resolveProvider('claude', {
+      scopes: config.scopes,
+      tokenUrl: config.tokenUrl,
+    })
+
+    expect(resolved.scopes).toEqual(claude.scopes)
+    expect(resolved.tokenUrl).toBe(claude.tokenUrl)
+    // The failure this produced was a TypeError from `scopes.join`, one call
+    // later and with nothing pointing back to here.
+    expect(() =>
+      buildAuthorizationUrl({
+        provider: resolved,
+        clientId: 'c',
+        redirectUri: 'myapp://auth/callback',
+        state: 'st-1',
+      }),
+    ).not.toThrow()
+  })
+
+  it('applies the same rule inside redirect, extraAuthParams and tokenRequest', () => {
+    const resolved = resolveProvider('openai', {
+      redirect: { mode: 'loopback', loopbackPort: undefined },
+      extraAuthParams: { codex_cli_simplified_flow: undefined as unknown as string },
+      tokenRequest: { style: 'form', includeClientIdInBody: undefined },
+    })
+
+    expect(resolved.redirect.loopbackPort).toBe(openai.redirect.loopbackPort)
+    expect(resolved.extraAuthParams?.['codex_cli_simplified_flow']).toBe('true')
+    expect(resolved.tokenRequest.includeClientIdInBody).toBe(true)
+  })
+
+  it('still lets a real value override', () => {
+    const resolved = resolveProvider('claude', { scopes: ['mine'], tokenUrl: 'https://x.test/t' })
+
+    expect(resolved.scopes).toEqual(['mine'])
+    expect(resolved.tokenUrl).toBe('https://x.test/t')
+  })
+})
+
+describe('resolveProvider refuses a name it inherited rather than declared', () => {
+  it('treats prototype keys exactly like any other unknown provider', () => {
+    // A provider id arrives from config files, CLI flags and URL segments, so
+    // it is not necessarily a name this library chose. A bare index read on the
+    // registry walks `Object.prototype`, and every one of these came back
+    // truthy — yielding a descriptor with `id: undefined`.
+    for (const name of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
+      expect(() => resolveProvider(name), name).toThrowError(OAuthError)
+      expect(() => resolveProvider(name), name).toThrowError(/Unknown provider/)
+    }
+
+    expect(() => resolveProvider('nope')).toThrowError(/Unknown provider/)
+  })
+})
+
 describe('authorizationHeader reflects the post-refresh token', () => {
   it('pairs the new token with the new token type', async () => {
     const client = createAuthClient({
@@ -366,5 +521,161 @@ describe('authorizationHeader reflects the post-refresh token', () => {
     })
 
     expect(await client.authorizationHeader()).toBe('DPoP FRESH')
+  })
+})
+
+/*
+ * `login()`'s `finally` only closed the receiver, `AuthStore.cancel()` only
+ * aborts, and `logout()` deleted only the `tokens:` key — so a login the user
+ * walked away from left its `pending:` record (PKCE verifier and redirect URI)
+ * and the `pending-latest:` pointer to it sitting in storage for the rest of
+ * the TTL, ten minutes by default.
+ *
+ * Sign-out hygiene above all: material for a flow the user abandoned should not
+ * outlive the abandoning. On a provider that never echoes `state` it is also
+ * the pointer a later state-less callback resolves against, which is the last
+ * test here.
+ */
+describe('an abandoned or signed-out login leaves nothing pending', () => {
+  const pendingKeys = (store: Map<string, string>) =>
+    [...store.keys()].filter((key) => key.startsWith('pending'))
+
+  /** A receiver that never hears anything back. */
+  const silentReceiver = (onPresent?: () => void): CallbackReceiver => ({
+    id: 'silent',
+    async start() {
+      return {
+        redirectUri: 'http://127.0.0.1:9999/cb',
+        async present() {
+          onPresent?.()
+        },
+        wait: () => new Promise<CallbackResult>(() => {}),
+        async close() {},
+      }
+    },
+  })
+
+  it('clears the record when the login is aborted', async () => {
+    const store = new Map<string, string>()
+    const controller = new AbortController()
+    const client = createAuthClient({
+      provider,
+      storage: memoryStorage(store),
+      fetch: async () => tokenResponse(),
+    })
+
+    await expect(
+      client.login({
+        receiver: silentReceiver(() => controller.abort()),
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ code: 'aborted' })
+
+    expect(pendingKeys(store)).toEqual([])
+  })
+
+  it('clears the record when the login times out', async () => {
+    const store = new Map<string, string>()
+    const client = createAuthClient({
+      provider,
+      storage: memoryStorage(store),
+      fetch: async () => tokenResponse(),
+    })
+
+    await expect(
+      client.login({ receiver: silentReceiver(), timeoutMs: 10 }),
+    ).rejects.toMatchObject({ code: 'timeout' })
+
+    expect(pendingKeys(store)).toEqual([])
+  })
+
+  it('clears the record when the callback is refused as forged', async () => {
+    const store = new Map<string, string>()
+    const client = createAuthClient({
+      provider,
+      storage: memoryStorage(store),
+      fetch: async () => tokenResponse(),
+    })
+
+    await expect(
+      client.login({ receiver: fixedReceiver({ code: 'INJECTED', state: 'not-ours' }) }),
+    ).rejects.toMatchObject({ code: 'state_mismatch' })
+
+    expect(pendingKeys(store)).toEqual([])
+  })
+
+  it('leaves a successful login exactly as it was', async () => {
+    const store = new Map<string, string>()
+    const client = createAuthClient({
+      provider,
+      storage: memoryStorage(store),
+      fetch: async () => tokenResponse(),
+    })
+
+    let issued: string | undefined
+    const receiver: CallbackReceiver = {
+      id: 'echo',
+      async start() {
+        return {
+          redirectUri: 'http://127.0.0.1:9999/cb',
+          async present(url) {
+            issued = new URL(url).searchParams.get('state') ?? undefined
+          },
+          async wait() {
+            return { code: 'good', state: issued! }
+          },
+          async close() {},
+        }
+      },
+    }
+
+    await expect(client.login({ receiver })).resolves.toMatchObject({ accessToken: 'AT' })
+    /* Consumed by the exchange, not by the cleanup — which must be a no-op here. */
+    expect(pendingKeys(store)).toEqual([])
+    expect(await client.getTokens()).toMatchObject({ accessToken: 'AT' })
+  })
+
+  it('drops a half-finished login on logout', async () => {
+    const store = new Map<string, string>()
+    const client = createAuthClient({
+      provider,
+      storage: memoryStorage(store),
+      fetch: async () => tokenResponse(),
+    })
+
+    await client.setTokens({
+      accessToken: 'AT',
+      refreshToken: 'RT',
+      tokenType: 'Bearer',
+      provider: 'demo',
+      raw: {},
+    })
+    await client.createAuthorization({ redirectUri: 'http://127.0.0.1:9999/cb' })
+    expect(pendingKeys(store).length).toBeGreaterThan(0)
+
+    await client.logout()
+
+    expect(pendingKeys(store)).toEqual([])
+    expect(await client.getTokens()).toBeUndefined()
+  })
+
+  it('leaves a stateless provider nothing to resolve a later callback against', async () => {
+    const stateless = defineProvider({ ...provider, id: 'stateless', echoesState: false })
+    const fetchImpl = vi.fn(async () => tokenResponse())
+    const client = createAuthClient({
+      provider: stateless,
+      storage: memoryStorage(),
+      fetch: fetchImpl,
+    })
+
+    await client.createAuthorization({ redirectUri: 'http://127.0.0.1:9999/cb' })
+    await client.logout()
+
+    // Without the pointer there is no "most recent flow" to correlate on, so a
+    // code arriving after sign-out is refused instead of exchanged.
+    await expect(client.completeAuthorization({ code: 'attacker-code' })).rejects.toMatchObject({
+      code: 'unknown_state',
+    })
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 })

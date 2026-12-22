@@ -41,13 +41,21 @@ For tenant `T`, the endpoints are all under
 | Authorization | `/authorize` |
 | Token | `/token` |
 | Device | `/devicecode` |
-| Logout | `/logout` |
 | Userinfo | `https://graph.microsoft.com/oidc/userinfo` |
 
 Default scopes are `https://cognitiveservices.azure.com/.default`, `offline_access`, `openid` and
 `profile`. The first is the Azure AI Services resource, which is what grants access to the models;
 the `.default` suffix tells Entra to issue whatever the app registration has been consented for,
 rather than asking per-scope.
+
+## Signing out
+
+Entra publishes no revocation endpoint. The `/oauth2/v2.0/logout` URL only clears the browser's
+sign-in session, it does not revoke a refresh token issued to your app.
+
+So `logout()` clears the local credential, and `logout --revoke` says it cleared locally only. To end
+the session itself, use Graph's `revokeSignInSessions` (`Revoke-MgUserSignInSession`), or
+**Entra ID > Users > Sign-ins**. Until then a leaked refresh token stays valid.
 
 ## Registering the app
 

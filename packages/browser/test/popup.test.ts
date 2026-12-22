@@ -67,6 +67,25 @@ function broadcastCallback(payload: string) {
   channel.close()
 }
 
+/**
+ * An older redirect page's acknowledgement: a receiver from before
+ * announcements carried ids, which echoes nothing back.
+ */
+function acknowledgeWithoutId() {
+  const channel = new BroadcastChannel('aioauth:callback-channel')
+
+  channel.postMessage({ kind: 'received' })
+  channel.close()
+}
+
+/** An acknowledgement naming an announcement that is not the one under test. */
+function acknowledgeSomeoneElse() {
+  const channel = new BroadcastChannel('aioauth:callback-channel')
+
+  channel.postMessage({ kind: 'received', id: 'a-different-announcement' })
+  channel.close()
+}
+
 /** Lets a posted `BroadcastChannel` message reach its listeners. */
 const delivered = () => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -195,14 +214,10 @@ describe('popupReceiver', () => {
   })
 
   /**
-   * A `postMessage` reaches the window that opened the popup and nowhere else,
-   * so there is no second attempt it could have been meant for and nothing for
-   * the receiver to rule on. An app passing `window.location.href` rather than
-   * the default `window.location.search`, against a provider that appends a
-   * fragment, produces exactly the payload a `state` filter here would drop —
-   * and the client, which has the authoritative `state`, would rather be told.
+   * The payload is a whole `window.location.href` with the provider's `#_=_`
+   * on it. The fragment is not part of `state`, so the callback still matches.
    */
-  it('hands a postMessage callback through whatever its state looks like', async () => {
+  it('takes a postMessage callback whose state carries a fragment artifact', async () => {
     const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
       provider,
     })
@@ -211,7 +226,100 @@ describe('popupReceiver', () => {
 
     deliverCallback('https://app.test/callback?code=abc&state=mine#_=_')
 
-    await expect(waiting).resolves.toEqual({ code: 'abc', state: 'mine#_=_' })
+    await expect(waiting).resolves.toEqual({ code: 'abc', state: 'mine' })
+
+    await started.close()
+  })
+
+  /**
+   * The hijacked-popup case. A named auxiliary window is reachable by name from
+   * anywhere in its browsing context group, so a page the user reached this app
+   * from can navigate the live popup to this app's own redirect page and have
+   * it post a denial back — same origin, same `WindowProxy`, so neither the
+   * origin check nor `event.source` can tell it apart. Only the missing `state`
+   * can, and taking such a payload would cancel a live sign-in outright.
+   */
+  it('ignores a state-less denial posted while an attempt is live', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider,
+    })
+    const settled = watch(started)
+    await started.present('https://provider.test/authorize?state=mine')
+
+    deliverCallback('https://app.test/callback?error=access_denied')
+    await delivered()
+
+    expect(settled.settled).toBe(false)
+
+    // The genuine callback still completes on the same receiver.
+    const waiting = started.wait()
+    deliverCallback('https://app.test/callback?code=abc&state=mine')
+
+    await expect(waiting).resolves.toEqual({ code: 'abc', state: 'mine' })
+
+    await started.close()
+  })
+
+  it('ignores a postMessage callback minted for another attempt', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider,
+    })
+    const settled = watch(started)
+    await started.present('https://provider.test/authorize?state=mine')
+
+    deliverCallback('https://app.test/callback?code=abc&state=theirs')
+    await delivered()
+
+    expect(settled.settled).toBe(false)
+
+    await started.close()
+  })
+
+  it('ignores a postMessage callback that beats present() to the window', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider,
+    })
+    const settled = watch(started)
+
+    deliverCallback('https://app.test/callback?error=access_denied')
+    await delivered()
+
+    expect(settled.settled).toBe(false)
+
+    await started.close()
+  })
+
+  /**
+   * The `state` test above is exempt for a provider declaring
+   * `echoesState: false`, which is the one the browser popup flow most often
+   * serves — so the name the popup is opened under has to stop being a constant
+   * an outsider can read out of the published source.
+   */
+  it('opens the popup under an unpredictable, per-attempt window name', async () => {
+    const names: string[] = []
+
+    for (const _attempt of [0, 1]) {
+      const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+        provider,
+      })
+      await started.present('https://provider.test/authorize?state=mine')
+      names.push(String(openSpy.mock.calls.at(-1)?.[1]))
+      await started.close()
+    }
+
+    expect(names[0]).not.toBe('aioauth-login')
+    expect(names[0]).not.toBe(names[1])
+    expect(names[0]).toMatch(/^aioauth-[0-9a-f]{32}$/)
+  })
+
+  it('still honours an explicit window name', async () => {
+    const started = await popupReceiver({
+      redirectUri: 'http://localhost/callback',
+      windowName: 'chosen',
+    }).start({ provider })
+    await started.present('https://provider.test/authorize?state=mine')
+
+    expect(openSpy.mock.calls.at(-1)?.[1]).toBe('chosen')
 
     await started.close()
   })
@@ -221,6 +329,165 @@ describe('popupReceiver', () => {
     expect(started.redirectUri).toBe('http://localhost/')
 
     await started.close()
+  })
+})
+
+/**
+ * A `postMessage` reaches one window, which is true and is not the same claim
+ * as "reaches one receiver". Two sign-ins started at once — a double-clicked
+ * button, or two provider buttons on one page — put two listeners on that same
+ * opener, and the browser hands every message to both. The receiver that did
+ * not open the popup then resolves with the other flow's callback, and the
+ * client, holding the authoritative `state`, reports a double-click as
+ * `state_mismatch … (possible CSRF)`.
+ *
+ * Two separate popups is the whole scenario; the window name plays no part in
+ * it, since the flows here settle from messages rather than from windows.
+ */
+describe('two popup sign-ins in flight at once', () => {
+  it('delivers a callback only to the attempt whose state it carries', async () => {
+    const first = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({ provider })
+    const second = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({ provider })
+
+    await first.present('https://provider.test/authorize?state=one')
+    await second.present('https://provider.test/authorize?state=two')
+
+    const watchedFirst = watch(first)
+
+    // The second popup finishes. Both listeners hear it.
+    deliverCallback('?code=c2&state=two')
+    await delivered()
+
+    await expect(second.wait()).resolves.toEqual({ code: 'c2', state: 'two' })
+    expect(watchedFirst.settled).toBe(false)
+
+    // And the first attempt is still live rather than poisoned, so its own
+    // callback still completes it.
+    deliverCallback('?code=c1&state=one')
+    await expect(first.wait()).resolves.toEqual({ code: 'c1', state: 'one' })
+
+    await first.close()
+    await second.close()
+  })
+
+  it('does not fail one attempt on the other’s denial', async () => {
+    const first = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({ provider })
+    const second = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({ provider })
+
+    await first.present('https://provider.test/authorize?state=one')
+    await second.present('https://provider.test/authorize?state=two')
+
+    const watchedFirst = watch(first)
+
+    deliverCallback('?error=access_denied&error_description=nope&state=two')
+    await delivered()
+
+    await expect(second.wait()).rejects.toMatchObject({ code: 'authorization_denied' })
+    expect(watchedFirst.settled).toBe(false)
+
+    await first.close()
+    await second.close()
+  })
+
+  /**
+   * The exemption the broadcast path already makes, kept identical here: a
+   * provider that echoes no `state` leaves nothing to tell two attempts apart,
+   * and refusing the callback on that basis would refuse the only callback such
+   * a provider can produce. Both attempts take it, which is the documented cost
+   * of `echoesState: false` rather than a gap in this filter.
+   */
+  it('still hands a callback to both when the provider echoes no state', async () => {
+    const unechoing = defineProvider({ ...provider, id: 'unechoing', echoesState: false })
+    const first = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: unechoing,
+    })
+    const second = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: unechoing,
+    })
+
+    await first.present('https://provider.test/authorize?state=one')
+    await second.present('https://provider.test/authorize?state=two')
+
+    deliverCallback('?code=whoever')
+
+    await expect(first.wait()).resolves.toEqual({ code: 'whoever' })
+    await expect(second.wait()).resolves.toEqual({ code: 'whoever' })
+
+    await first.close()
+    await second.close()
+  })
+})
+
+describe('popupReceiver with the close-poll turned off', () => {
+  it('does not fail the login when the handle reports closed from the start', async () => {
+    popup.closed = true
+    const started = await popupReceiver({
+      redirectUri: 'http://localhost/callback',
+      pollIntervalMs: 5,
+      pollForClose: false,
+    }).start({ provider })
+    const watched = watch(started)
+    await started.present('https://provider.test/authorize?state=mine')
+
+    // Several poll intervals, were the poll running at all.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(watched.settled).toBe(false)
+
+    deliverCallback('?code=abc&state=mine')
+    await expect(started.wait()).resolves.toEqual({ code: 'abc', state: 'mine' })
+
+    await started.close()
+  })
+
+  /**
+   * The obvious fix — reading `popup.closed` once, straight after
+   * `window.open`, and skipping the poll if it is already true — cannot work,
+   * and this is why: the group swap happens when the popup commits its first
+   * cross-origin navigation, not when it opens, so the handle reads `false` at
+   * open time and flips underneath the poll a moment later. A receiver that
+   * has been told may not depend on the state of the handle at any particular
+   * moment.
+   */
+  it('honours the option even when the handle only starts lying later', async () => {
+    const started = await popupReceiver({
+      redirectUri: 'http://localhost/callback',
+      pollIntervalMs: 5,
+      pollForClose: false,
+    }).start({ provider })
+    const watched = watch(started)
+    await started.present('https://provider.test/authorize?state=mine')
+
+    // Open, honest, and only then disowned — the order a real COOP swap
+    // happens in.
+    expect(popup.closed).toBe(false)
+    popup.closed = true
+
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(watched.settled).toBe(false)
+
+    deliverCallback('?code=abc&state=mine')
+    await expect(started.wait()).resolves.toEqual({ code: 'abc', state: 'mine' })
+
+    await started.close()
+  })
+
+  it('polls by default, and when told to explicitly', async () => {
+    // The option only ever removes the poll; nothing about the default moves.
+    for (const options of [{}, { pollForClose: true }]) {
+      const started = await popupReceiver({
+        redirectUri: 'http://localhost/callback',
+        pollIntervalMs: 5,
+        ...options,
+      }).start({ provider })
+      const waiting = started.wait()
+      await started.present('https://provider.test/authorize')
+
+      popup.closed = true
+      await expect(waiting).rejects.toMatchObject({ code: 'aborted' })
+
+      await started.close()
+      popup.closed = false
+    }
   })
 })
 
@@ -266,14 +533,20 @@ describe('popupReceiver against a provider that severs the opener', () => {
     await started.close()
   })
 
-  it('surfaces a provider denial arriving over the channel', async () => {
+  /**
+   * A denial only fails the attempt over this channel when it echoes the
+   * `state` that was presented — anything the receiver cannot attribute is
+   * left alone, since a broadcast reaches every context on the origin and a
+   * page on another origin can get this one's redirect page loaded.
+   */
+  it('surfaces a provider denial that echoes the presented state', async () => {
     const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
       provider: severingProvider,
     })
     const waiting = started.wait()
-    await started.present('https://severe.test/authorize')
+    await started.present('https://severe.test/authorize?state=xyz')
 
-    announceCallback('?error=access_denied&error_description=nope')
+    announceCallback('?error=access_denied&error_description=nope&state=xyz')
 
     await expect(waiting).rejects.toMatchObject({
       code: 'authorization_denied',
@@ -357,11 +630,122 @@ describe('announceCallback', () => {
     await started.close()
   })
 
+  /**
+   * The acknowledgement travels the same broadcast the callback did, so it
+   * reaches every redirect page announcing at that moment and not only the one
+   * it answers. Two sign-ins on one origin — a second tab, a user who started
+   * again — put two of them there inside the same 1500ms window.
+   *
+   * An unattributed acknowledgement settles both: the page whose callback was
+   * dropped is told it was delivered and closes itself, and the tab waiting on
+   * that sign-in hangs until its `timeoutMs` with a code that no longer exists
+   * anywhere. `window.close()` is the irreversible half, hence the call count.
+   */
+  it('ignores an acknowledgement addressed to another announcement', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: severingProvider,
+    })
+    await started.present('https://provider.test/authorize?state=mine')
+
+    const mine = announceCallback('?code=mine&state=mine', 200)
+    const other = announceCallback('?code=not-mine&state=another-tab', 200)
+
+    expect(await Promise.all([mine, other])).toEqual([true, false])
+    await expect(started.wait()).resolves.toEqual({ code: 'mine', state: 'mine' })
+    // Only the announcement that was actually taken closed its window.
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+
+    await started.close()
+  })
+
+  it('takes an unaddressed acknowledgement at the deadline, not before', async () => {
+    /*
+     * A receiver from a release before acknowledgements were addressed answers
+     * without naming anyone. The redirect page is routinely loaded from an
+     * unpinned CDN while the app bundle is pinned, so a new page meeting an old
+     * receiver is the ordinary skew, and resolving `false` there would leave a
+     * window on screen telling the user their sign-in went nowhere when it went
+     * through. It cannot settle the announcement outright — that is the
+     * unattributable answer the id exists to refuse — so it is held to the
+     * deadline, by which point any addressed acknowledgement has arrived.
+     */
+    const channel = new BroadcastChannel('aioauth:callback-channel')
+    channel.onmessage = (event: MessageEvent<{ kind: string }>) => {
+      if (event.data?.kind === 'callback') {
+        channel.postMessage({ kind: 'received' })
+      }
+    }
+
+    const started = Date.now()
+    await expect(announceCallback('?code=abc&state=xyz', 120)).resolves.toBe(true)
+    expect(Date.now() - started, 'it should wait out the deadline').toBeGreaterThanOrEqual(100)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+
+    channel.close()
+  })
+
   it('leaves the window open when nothing acknowledges', async () => {
     // Whoever opened the redirect URL by hand is reading this page, not a
     // popup to be swept away.
     await expect(announceCallback('?code=nobody-home', 20)).resolves.toBe(false)
     expect(closeSpy).not.toHaveBeenCalled()
+  })
+
+  /**
+   * A `BroadcastChannel` carries acknowledgements as widely as it carries
+   * announcements. One receiver confirming its own callback therefore also
+   * reaches an unrelated `announceCallback` running in another tab, and an
+   * announcement that accepts any acknowledgement at all would take it —
+   * reporting a delivery that never happened, resolving `true`, and closing a
+   * window whose code nobody has. The shipped consumer of that boolean is the
+   * CDN example's callback page, which would skip its "not opened by a sign-in
+   * popup" message and sit on "Signing you in…" indefinitely.
+   */
+  it('ignores an acknowledgement meant for a different announcement', async () => {
+    // A `state` no receiver in this file ever presents, so the only thing that
+    // could settle this announcement is the stray acknowledgement itself.
+    const announced = announceCallback('?code=orphan&state=orphan-attempt', 60)
+    const watched = { settled: false }
+    announced.then(() => (watched.settled = true))
+
+    acknowledgeSomeoneElse()
+    await delivered()
+
+    expect(watched.settled).toBe(false)
+    expect(closeSpy).not.toHaveBeenCalled()
+
+    // And it goes on to time out honestly, which is what tells a page nobody
+    // was waiting on that it was opened by hand.
+    await expect(announced).resolves.toBe(false)
+    expect(closeSpy).not.toHaveBeenCalled()
+  })
+
+  /**
+   * The tolerance that makes the id safe to introduce at all. The redirect page
+   * loads the SDK on its own — commonly from a CDN, commonly pinned elsewhere —
+   * so an announcer on this version has to keep accepting the id-less
+   * acknowledgement an older receiver sends. Refusing it would strand sign-ins
+   * that in fact completed, which is a worse failure than the one the id fixes.
+   */
+  it('still accepts an acknowledgement from a receiver too old to echo an id', async () => {
+    const announced = announceCallback('?code=mine&state=mine', 200)
+
+    acknowledgeWithoutId()
+
+    await expect(announced).resolves.toBe(true)
+  })
+
+  it('accepts the acknowledgement a current receiver sends back', async () => {
+    // The end-to-end pairing, to pin that the receiver echoes what it was sent
+    // rather than the two halves merely tolerating each other.
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: severingProvider,
+    })
+    await started.present('https://severe.test/authorize?state=xyz')
+
+    await expect(announceCallback('?code=abc&state=xyz')).resolves.toBe(true)
+
+    await started.close()
   })
 })
 
@@ -504,6 +888,52 @@ describe('a callback broadcast while another attempt is open', () => {
 
     broadcastCallback('?code=unechoed')
 
+    await expect(started.wait()).resolves.toEqual({ code: 'unechoed' })
+  })
+
+  /**
+   * The same "nothing to compare" seen from the attacker's side, and the
+   * reason a failure is held to a stricter rule than a success. An
+   * authorization URL that carries no `state` — OpenRouter strips it in
+   * `buildAuthParams` — leaves the receiver taking whatever arrives, and the
+   * redirect page announces whatever query string it was loaded with. A page
+   * on another origin that opens this origin's redirect page with
+   * `?error=access_denied` (a `<a target="_blank" rel="noopener">` is enough;
+   * no iframe and no opener involved) therefore puts a denial on this channel,
+   * and settling on it would cancel a live sign-in from off-origin. The
+   * `?code=` callback such a provider actually sends still lands.
+   */
+  it('does not let a state-less denial cancel an attempt that presented no state', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: severingProvider,
+    })
+    await started.present('https://provider.test/authorize')
+
+    const watched = watch(started)
+
+    broadcastCallback('?error=access_denied&error_description=nope')
+    await delivered()
+
+    expect(watched.settled).toBe(false)
+
+    broadcastCallback('?code=mine')
+    await expect(started.wait()).resolves.toEqual({ code: 'mine' })
+  })
+
+  it('does not let a state-less denial cancel an attempt on a provider that echoes no state', async () => {
+    const started = await popupReceiver({ redirectUri: 'http://localhost/callback' }).start({
+      provider: defineProvider({ ...severingProvider, echoesState: false }),
+    })
+    await started.present('https://provider.test/authorize?state=presented')
+
+    const watched = watch(started)
+
+    broadcastCallback('?error=access_denied')
+    await delivered()
+
+    expect(watched.settled).toBe(false)
+
+    broadcastCallback('?code=unechoed')
     await expect(started.wait()).resolves.toEqual({ code: 'unechoed' })
   })
 

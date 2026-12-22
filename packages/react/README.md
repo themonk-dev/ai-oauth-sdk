@@ -33,7 +33,9 @@ Share one session across a tree with `<AuthProvider>` + `useAuthContext()`.
 ## Notes
 
 The client is memoised on the options that identify it, so re-renders do not drop in-flight flows
-or the token cache.
+or the token cache. The adapters (`storage`, `crypto`, `fetch`) are not among them. If you
+scope `storage` per signed-in user, pass a `storageKey` or `accountKey` that changes with them.
+Swapping the adapter alone keeps the previous user's client and tokens.
 
 State updates are guarded against unmount, because OAuth flows routinely outlive the component that
 started them. The user wanders off to the provider's consent screen and comes back, and by then the

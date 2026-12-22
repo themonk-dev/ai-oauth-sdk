@@ -29,6 +29,12 @@ const client = createAuthClient({ provider: acme })
 request with the client id in the body, `/callback` as the loopback path, and `localhost` as the
 loopback host. State only what makes yours different.
 
+<Callout title="Pick an id no built-in answers to">
+  Stored credentials are keyed on the id, and three built-ins also answer to an id they used to have:
+  `anthropic`, `google` and `microsoft`. If you name your own provider after one of those, the two
+  share a storage key. `reservedProviderIds` is the full set to check against.
+</Callout>
+
 ## From an OIDC discovery document
 
 ```ts
@@ -47,7 +53,9 @@ Pass the issuer URL, not the `.well-known` path. It fetches
 `device_authorization_endpoint` and `scopes_supported` from it.
 
 This is the more durable option for anything long-lived, because an endpoint move needs no release
-on your side. Anything you pass explicitly still wins over the document.
+on your side. Anything you pass explicitly still wins over the document, `deviceAuthorizationUrl`
+included. Values you pass are your own config, so they are not held to the https rule that the
+document's own values are.
 
 ## The escape hatches
 
@@ -160,8 +168,8 @@ enterprise accounts. So neither is knowable from the descriptor.
 | `clientId` | `string` | Usually supplied by the consumer instead. |
 | `clientSecret` | `string` | For providers that insist, such as Gemini. |
 | `requiresClientId` | `boolean` | Set false when none is transmitted. Defaults to `true`. |
-| `usePkce` | `boolean` | Defaults to `true`. |
-| `pkceMethod` | `'S256' | 'plain'` | Defaults to `S256`. |
+| `usePkce` | `boolean` | Defaults to `true`. Only an explicit `false` turns PKCE off; leaving the field out, or passing `undefined`, keeps it on. |
+| `pkceMethod` | `'S256' \| 'plain'` | Defaults to `S256`. |
 | `tokenRequest` | `TokenRequestSpec` | style form or json, plus header and body options. |
 | `extraAuthParams` | `Record<string, string>` | Appended to the authorization URL. |
 | `deviceAuthorizationUrl` | `string` | RFC 8628 endpoint, when supported. |

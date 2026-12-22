@@ -20,6 +20,7 @@ interface TokenSet {
   email?: string
   clientId?: string
   provider: string
+  tokenEndpointOrigin?: string
   raw: Record<string, unknown>
 }
 ```
@@ -36,6 +37,7 @@ interface TokenSet {
 | `email` | `string` | Account email, when the provider returns or encodes one. |
 | `clientId` | `string` | The client id the provider issued to your app, for `chatgpt`. Refresh and revocation use it. |
 | `provider` | `string` | The provider id this token belongs to. |
+| `tokenEndpointOrigin` | `string` | Origin of the token endpoint that issued it. Recorded by `setTokens()`; absent on records written before this field existed. |
 | `raw` | `Record<string, unknown>` | The untouched token-endpoint response. |
 
 <Callout type="error" title="raw holds a second copy of every credential">
@@ -44,6 +46,13 @@ interface TokenSet {
   you want. Reach into `raw` only for something a provider returns that this interface has no name
   for.
 </Callout>
+
+## Where it came from
+
+`tokenEndpointOrigin` records the origin of the endpoint that issued the token set. `setTokens()`
+fills it in, and you rarely read it. A renamed provider uses it to check that a credential stored
+under its old id is really its own, see [Security](/docs/resources/security). Records written by an
+older version carry no origin and are still accepted.
 
 ## Expiry
 
